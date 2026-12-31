@@ -70,19 +70,27 @@ Reuse Stage 1 access, JSON, ID and error conventions.
 
 | Request | Success |
 | --- | --- |
-| `GET /api/projects` | `200` with active summaries in name order under `projects`. Empty list is `{"projects":[]}`. |
-| `POST /api/projects` | `201` with the ready project. |
+| `GET /api/projects` | `200` with active summaries under `projects`, sorted by name ignoring case. Empty list is `{"projects":[]}`. |
+| `POST /api/projects` | `201` with the original ready project, including on replay. |
 | `GET /api/projects/{project_id}` | `200` with the active project. |
 | `POST /api/projects/{project_id}/archive` | Send `{}`. Return `200` with `{"archived":true}`, including repeats. Keep all files and records. |
 
-Create accepts exactly these fields.
+Create requires exactly the fields below. Trim Unicode whitespace from both ends of `name`, `goal` and `metric` only before validation, comparison and storage. Lengths count Unicode code points.
 
-- `name` must fully match `[A-Za-z][A-Za-z0-9_-]{0,63}`.
-- `goal` is a nonblank string.
-- `score` contains `metric` (nonblank string), `direction` (`higher` or `lower`) and `margin` (finite number ≥ 0 in metric units).
+- `project_id` is a browser-generated UUIDv4, fresh per create and reused on retry.
+- `name` must fully match `[A-Za-z][A-Za-z0-9_-]*` (maximum 64).
+- `goal` is a string of length 1–16,000.
+- `score` requires exactly `metric` (string of length 1–128), `direction` (`higher` or `lower`) and `margin` (finite JSON number ≥ 0 in metric units, fractions allowed, no strings or booleans).
 
-A summary has `project_id`, `name`, `letter` (uppercase first letter) and `color` (server-assigned `#RRGGBB`). Names are unique ignoring case. Letter/color pairs are unique. Both reservations survive archiving.
+A summary has `project_id`, `name`, `letter` (uppercase first letter) and `color` (server-assigned `#RRGGBB`). Names are unique ignoring case. Colors are unique. Archive retains both reservations.
 
-A full project adds `goal`, `score` and `current_task` with `type` set to `build`, `text` equal to the goal and `status` set to `not_started`. Empty panels need no data.
+A full project adds `goal`, `score` and `current_task` with `type` set to `build`, `text` equal to the goal and `status` set to `not_started`.
 
-Invalid input gives `400 invalid_request`. Unknown IDs and reads of archived projects give `404 project_not_found`. Duplicate names or occupied paths give `409 name_taken`. Only an identical create may resume a pending project. Repo failure gives `500 repo_creation_failed`. Keep unfinished projects hidden. If a reply is lost, refresh the list before retrying.
+Apply the first matching check in order.
+
+1. Follow Stage 1 access, route and media type checks (`403`, `404`, `415`).
+2. Return `400 invalid_request` for malformed JSON, missing or extra fields at any level, wrong types, invalid IDs, blank strings, bad name syntax, direction or margin.
+3. Return `413 project_too_long` if any trimmed string exceeds its maximum.
+4. On create, compare stored fields by value, case-sensitive. Different content under the same ID gives `409 project_id_conflict`. Identical retries wait for an ongoing create and replay the result even after archive, without unarchiving.
+5. Reads and archive give `404 project_not_found` for unknown or pending IDs, as do reads of archived projects.
+6. New creates give `409 name_taken` for reserved names or existing paths ignoring case, then `500 repo_creation_failed` for repo failures.
