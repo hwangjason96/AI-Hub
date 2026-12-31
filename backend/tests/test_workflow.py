@@ -1010,6 +1010,23 @@ class ReplyTest(unittest.TestCase):
             with self.subTest(str(items)[:60]):
                 self.refuses("invalid_output", read, *items)
 
+    def test_crossing(self):
+        have = {"a.py": ("100644", b"old"), "frontend/a": ("100644", b"old")}
+
+        def read(reason, *items):
+            reply = {"files": [{"path": p, "text": t} for p, t in items], "crossing": reason}
+            return agents.read_edits(json.dumps(reply), "compute", have, "gpt")
+
+        inside, outside = ("a.py", "new"), ("frontend/b", "1")
+        self.assertEqual(read("é" * 1000, inside, outside)[1:], (["frontend/b"], "é" * 1000))
+        self.assertEqual(read("why", ("frontend/a", None))[0], {"frontend/a": None})
+        for reason, *items in (
+            ("why", inside), ("why",), ("a" * 1001, outside), (" ", outside), (None, outside),
+            (1, outside), ("why", inside, ("frontend/a", "old")),
+        ):  # fmt: skip
+            with self.subTest(str((reason, items))[:60]):
+                self.refuses("invalid_output", read, reason, *items)
+
     def test_audit(self):
         good = [
             audit(), audit(finding("minor")), audit(finding(), finding("minor", "visual")),

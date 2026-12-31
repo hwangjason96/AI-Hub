@@ -244,16 +244,19 @@ class Workflow:
         if doc["status"] in TERMINAL:
             return
         error, at = failure(stop.code, stop.model, stop.message), now()
-        crossing = self._abandon(doc)
         writer = self._writer(doc)
-        if writer and writer["status"] in OPEN and crossing:
-            writer.update(status="cancelled", finished_at=at)  # the vote failed, not its edit
-        elif writer and writer["status"] in OPEN:
+        voting = writer and writer["crossing"]["status"] == "pending"
+        crossing = None
+        if writer and not voting:  # its edit was allowed, but could not be applied
             writer.update(status="failed", finished_at=at, error=error)
-        if not writer or crossing:
-            if not doc["steps"] or doc["steps"][-1]["status"] not in OPEN:
-                self._open(doc, None if crossing else stop.model)
+        else:
+            last = doc["steps"][-1] if doc["steps"] else None
+            if not last or last is writer or last["status"] not in OPEN:
+                self._open(doc, None if voting else stop.model)
             self._close(doc, "failed", at, error)
+            if voting:  # the vote failed, not the writer
+                crossing = self._abandon(doc)
+                writer.update(status="cancelled", finished_at=at)
         doc["status"], doc["error"] = "failed", error
         doc["_journal"] = None
         self._save(doc, "failed", crossing=crossing, code=stop.code)
@@ -392,6 +395,17 @@ class Workflow:
         env = agents.environment(self.box.packages(), self.config.python)
         return agents.instruction(doc["step"], doc, row, agents.snapshot(files), env)
 
+    async def _before_launch(self, doc: dict):
+        """Close an attempt cut off earlier, so that trouble found now is not put on it."""
+        last = doc["steps"][-1]
+        if last["status"] in OPEN and last is not self._writer(doc):
+            self._close(doc, "interrupted", now())
+            self._save(doc)
+        _, project = self._project(doc)
+        await self._thread(
+            self.git.untouched, project, doc["task_id"], doc["_main"], doc["head"]
+        )
+
     @staticmethod
     def _no_calls(doc: dict, model: str) -> Stop:
         return Stop("call_limit", model,
@@ -521,7 +535,7 @@ class Workflow:
         reply = self.tasks.payload(task_id, "reply")
         if reply is None:
             frozen = json.loads(self.tasks.payload(task_id, "instruction"))
-            await self._thread(self.git.untouched, project, task_id, doc["_main"], doc["head"])
+            await self._before_launch(doc)
             try:
                 doc, reply = await self._ask(doc, model, **frozen, keep=True)
             except ModelFailed as stop:
@@ -606,8 +620,7 @@ class Workflow:
     async def _do_vote(self, doc: dict):
         work, task_id = doc["_work"], doc["task_id"]
         model = work["voters"][work["voter"]]
-        _, project = self._project(doc)
-        await self._thread(self.git.untouched, project, task_id, doc["_main"], doc["head"])
+        await self._before_launch(doc)
         frozen = json.loads(self.tasks.payload(task_id, "ballot"))
         try:
             doc, reply = await self._ask(doc, model, **frozen)

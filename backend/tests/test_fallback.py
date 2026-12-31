@@ -308,6 +308,39 @@ class CrossingTest(Case):
             ("vote", None, "failed", "repo_changed")])  # fmt: skip
         self.assertEqual(self.callers("vote"), ["gpt"])
 
+    async def test_a_change_by_hand_during_a_pause_is_not_the_models_fault(self):
+        away = Outcome(code="sign_in_required")
+        for number, (script, before) in enumerate((
+            ({"compute": [away]}, []),
+            ({"compute": [BOTH], "vote": [away]}, [("compute", "claude", "cancelled", None)]),
+        )):  # fmt: skip
+            for restart in (False, True):
+                with self.subTest(number=number, restart=restart):
+                    name = f"net{number}{restart}"
+                    self.script = dict(script)
+                    doc = await self.run_to("sign_in_required", name=name)
+                    if restart:
+                        await self.shut()
+                        await self.boot()
+                    (self.networks / name / "mine.txt").write_text("keep")
+                    await self.do(doc, "resume")
+                    doc = await self.until(doc["task_id"], "failed")
+                    step, model = ("vote", "gpt") if before else ("compute", "claude")
+                    self.assertEqual(self.tries(doc), [
+                        *before, (step, model, "interrupted", None),
+                        (step, None, "failed", "repo_changed")])  # fmt: skip
+
+    async def test_a_voter_that_fails_the_task_is_logged(self):
+        self.script |= {"compute": [BOTH], "vote": [Outcome(code="sandbox_error")]}
+        doc = await self.run_to("failed")
+        self.assertEqual(self.tries(doc), [
+            ("compute", "claude", "cancelled", None), ("vote", "gpt", "failed", "sandbox_error")])  # fmt: skip
+        (entry,) = self.logged("crossing")
+        self.assertEqual(entry["status"], "cancelled")
+        self.assertEqual([(v["model"], v["called"]) for v in entry["votes"]],
+                         [("gpt", True), ("gemini", False)])  # fmt: skip
+        self.assertEqual(entry["votes"][0]["error"]["code"], "sandbox_error")
+
     async def test_a_change_by_hand_after_approval(self):
         async def edited():
             (self.networks / "Digits/mine.txt").write_text("keep")
