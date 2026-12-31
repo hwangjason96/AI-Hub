@@ -386,3 +386,219 @@ Keep the existing error shape and safe text rules.
 | `all_writers_failed` | Terminal task error after all three writers failed the same edit. | `null`. |
 
 Use a short summary for `all_writers_failed`. The UI takes the three reasons in order from `failed` records matching the task’s `round` and writing `step` with non-null `model`. Never replace the third writer’s own error with the aggregate error. No new HTTP errors.
+
+# Stage 5 · Training runs
+
+Reuse Stage 1 access, JSON, ID, time and error conventions. Keep Stage 2 `score`, Stage 3 task routes and Stage 4 decisions. Project creation and its replay stay unchanged.
+
+## Routes
+
+| Request | Success |
+| --- | --- |
+| `GET /api/projects/{project_id}/runs` | `200` with training availability, active work and the first page of runs. |
+| `GET /api/projects/{project_id}/runs?before={run_id}` | `200` with the next page. |
+| `POST /api/projects/{project_id}/runs` | `202` for a new run, `200` on replay. |
+| `GET /api/runs/{run_id}` | `200` with the run snapshot. |
+| `POST /api/runs/{run_id}/final` | `202` for a new final evaluation, `200` on replay. |
+| `POST /api/runs/{run_id}/stop` | `202` for an accepted stop, `200` on replay. |
+
+Train requires exactly `{"run_id":"…"}`. Final requires exactly `{"action_id":"…","version":4}` with the positive integer version shown at confirmation. Stop requires exactly `{"action_id":"…","target":"training"}` with target `training` (including validation) or `final`. Generate a fresh browser UUIDv4 per intentional request.
+
+Return `{"run_id":"…","version":1}` with the post-transition version, 1 for Train. Save the receipt and transition together. Replay the original receipt even after later changes or archive. Retry sends the identical request. Check the run ID and positive integer version, then use that version as a floor when fetching the snapshot.
+
+## Project files
+
+Require regular files `training.json` and `train.py` at the root of the selected commit. Apply Stage 3 **Model replies and results** path and source limits. Also cap all exported blobs together, including binaries, at 16 MiB. Check Git object sizes before reading contents for availability, Train or export. Never execute project code to inspect availability.
+
+`training.json` is one UTF-8 JSON object of at most 16 KiB with exactly these fields.
+
+```json
+{
+  "data": "dated_csv",
+  "settings": {
+    "seed": 42,
+    "steps": 100,
+    "batch_size": 64,
+    "learning_rate": 0.001
+  }
+}
+```
+
+`data` is `dated_csv` or `synthetic`. `settings` is a project-defined object with a required integer `seed` from 0 through 2³²−1. Exclude booleans as seeds. Allow up to eight nested containers counting the settings object as one. Reject duplicate keys, nonfinite numbers and invalid Unicode. Save the whole object by value. Settings change through a project edit and merge. No command lines, environment overrides or dependency installation.
+
+The trusted launcher uses the test environment’s Python with `-I -B`, adds the read-only export last on the import path after the gate and imports `train.py`. Require these functions.
+
+```python
+def train(settings, data, report, weights):
+    ...
+
+def score(settings, data, weights, eval_start):
+    ...
+```
+
+- `settings` is a fresh copy of `training.json`’s `settings`. Use its seed for repeatable initialization and sampling.
+- `data` is a `pathlib.Path` to `/data` with the read-only subdirectories in **Local data**. For `synthetic` it is empty. Generate independent training and evaluation examples from the seed. Synthetic runs have validation only and receive `eval_start=None`.
+- `report(step, loss)` records training loss. `step` is a strictly increasing positive integer up to 2⁵³−1. `loss` is a finite JSON number. No booleans. Report at least once, including the last step. Space reports to stay within 10,000 points. On invalid input the launcher signals a fatal protocol violation immediately and raises `ValueError`. Latch `invalid_metrics` even if the project catches it.
+- `weights` is a `pathlib.Path` to a single file. Training writes only the final model state including fitted scaling parameters to `/out/weights` (no sibling checkpoints) and returns `None`. Scoring gets the same bytes read-only and returns one finite number in the project’s `score.metric` units. Exclude booleans. Use inference mode and no fitting. For PyTorch save a state dictionary and load it on CPU with `weights_only=True`.
+- Both calls must finish normally with exit code zero. No other return values, commands or files are results. The project gets no database, Git metadata, other runs or control over the next phase.
+
+Use a separate pipe for UTF-8 JSON lines. The launcher sends exactly `{"step":1,"loss":0.5}` per report, then `{"export":true}` after a normal train return and file checks, then `{"trained":true}` after closing the weight stream, or just `{"score":0.42}` for scoring. Require newline termination, at most 256 bytes per line and 2 MiB total per phase. Validate in the parent as untrusted input, including order, exact fields, counts, numbers, completion and EOF. Reject trailing records. Drain stdout and stderr separately from results. Never parse them as metrics.
+
+Give `plan`, `compute`, `visual` and `audit` this contract, project score, available data mode, training preview, CPU packages and limits in `agents.py`. Include the measured 2.7 seconds per step for one 3.16M-parameter transformer with four threads. Budget conservatively for contention and validation. Give web-enabled `critique` the contract and limits without a preview. Instruct models never to copy preview records into replies, code or search queries. Preserve Stage 4 **Recovery and compatibility** and fallback inputs. No extra calls.
+
+Require support on new builds, preservation on modify and migration of older projects on request. Include a small offline `unittest` with invented fixtures covering both functions, reports and weight reload. For dated predictions test that changing observations unavailable at prediction time leaves the prediction unchanged. Ask audit to check horizons, scaling and leakage. Never substitute generated examples for missing market data.
+
+## Local data
+
+Use `AI_HUB_DATA/datasets/<project_id>/`, with `AI_HUB_DATA` defaulting to the existing hub data directory. Create an empty private folder for each project, including older projects. Document the location and preparation in the back-end README. Jason supplies the files locally. No upload, URL or fetch route.
+
+For `dated_csv` accept flat regular files with ASCII names matching `[A-Za-z0-9._-]+\.csv` in full, for example `SPY.csv`. Open relative to verified directory descriptors without following links. Reject links, multiple hard links, special files, directories and unexpected entries. Limit input to 10,000 files, 64 MiB each and 2 GiB total. Check while reading. Require UTF-8 comma-separated CSV with standard quoting, first header field `date`, at least one observation per file and consistent field count within each file. Parse every first field as a real `YYYY-MM-DD` date. Malformed data or dates after the UTC day of capture give `invalid_data`.
+
+Choose the latest calendar month containing at least ten distinct observation dates across all files. Set `final_start` to its first day, `validation_start` to the preceding month’s first day and exclusive `end` to the following month’s first day. Ignore later rows after validation of input. December qualifies on December 31 if it has ten dates, even without a December 31 row. Require a qualifying month and at least one row in each partition or fail with `data_missing`. Never skip a missing validation month.
+
+| Directory under `/data` | Dates | Mounted for |
+| --- | --- | --- |
+| `train/` | Before `validation_start` | All phases |
+| `validation/` | From `validation_start` up to but excluding `final_start` | Both scores |
+| `final/` | From `final_start` up to but excluding `end` | Final score only |
+
+The hub writes separate filtered CSVs preserving basename, header and row order. Omit files without rows in that partition. Mount only these directories read-only, never the source, snapshot parent or source descriptors. Scoring uses older partitions for history. Pass `eval_start` as the ISO start date of the scored month. Score only targets observed in that month with the entire prediction horizon available by its end in the supplied rows. At each prediction use only information available before the target becomes known. Fit scaling on training alone. Jason supplies correctly dated features without future information or held-out copies in the repo. Tests and review check semantics the hub cannot infer from dates.
+
+Capture privately during preparation. Reject changes to the file set or inputs during capture with `data_changed`. Hash the split and disjoint filtered files in partition and filename order with SHA-256, framing each path and content with its length. Use the lowercase hex digest as `data_id`. Publish once by atomic rename into `snapshots/<data_id>/`, reusing a verified identical snapshot. Keep it immutable for every referencing run. Final always uses that run’s frozen inputs.
+
+At task preparation apply the same filter even before a config exists. Preview only filtered training files in filename order with name, training row count, training date range, header and first two training rows. Omit raw sizes and all held-out metadata, rows and results. Bound serialized previews to 512 UTF-8 bytes per file and 8 KiB total, marking omissions. Treat as untrusted under Stage 3 instruction limits. Empty, invalid or unavailable data gives a notice without failing the task. Project tests get invented fixtures only.
+
+## Queue and states
+
+Train pins the full clean `main` commit, project score and settings at acceptance. Verify the project marker, checkout, ref and source as in Stage 3. Serialize Train and list availability checks with Git merge moves under the same per-project lock. Never take an unmerged task head. Use `Git.export` of the pinned commit for every phase. A later change to `main` does not invalidate it.
+
+Keep at most one nonterminal training or final job per project. One global worker takes jobs by acceptance time, then job ID (`run_id` for Train, `action_id` for Final). Hold the slot through preparation, training, validation and cleanup. A final request joins the same queue. Keep the Barrack worker and its decisions independent. A manual merge starts no job.
+
+| Job field | Normal progression |
+| --- | --- |
+| `status` | `queued` → `preparing` (export and capture) → `training` (loss and weight publication) → `validating` → `completed` |
+| `final.status` | `queued` → `scoring_final` → `completed` |
+
+Either job can fail as `failed` or stop via `stopping` → `stopped`. Only `completed`, `failed` and `stopped` are terminal. A run is active while either job exists in a nonterminal state.
+
+A final job has its own state inside the run. It never changes the training job’s status, loss, validation score or weights. Allow one accepted final request per completed dated run. An interrupted request resumes as the same request. A stopped or failed final remains recorded. Never start another final automatically. Show earlier final requests for the same project and date range before confirmation, including unsuccessful ones.
+
+Offer `stop` for queued, preparing, training, validating or scoring work. Match the specified run and target regardless of metric updates. Never redirect a training Stop to final scoring. A queued stop can go straight to `stopped`. Otherwise persist `stopping` before signalling the worker. An accepted stop wins over late results. Preserve accepted metrics and any already published weights. Discard partial output. Never begin the next phase after a stop.
+
+## Sandbox and storage
+
+Reuse `testbox.py` scope creation, startup handshake, memory watcher and cleanup. Use a distinct scope prefix per hub and job type. Keep the existing test profile.
+
+| Limit | Training | Each score |
+| --- | --- | --- |
+| Wall time after gate | 90 minutes | 15 minutes |
+| CPUWeight | 10 | 10 |
+| Processes and threads combined | 64 | 64 |
+| Summed PSS | 6 GiB | 6 GiB |
+| Private `/tmp` | 512 MiB | 512 MiB |
+| Weight output | 256 MiB | None |
+| Combined stdout and stderr retained | 64 KiB | None |
+
+Use bubblewrap with no network, real home, logins, GPU, host data tree or writable repo. Clear the environment. Set CPU thread counts to four. Use low scheduling weight so concurrent tests and the hub take priority under contention. Mount the system, environment, trusted launcher, exported source and selected data read-only. Keep only bounded scratch space writable. Give training a separate size-limited private output filesystem for the weight file. No writable host folder. Stream the file through a bounded pipe to private staging or use an equivalent bounded export. Never accept a path selected by project code.
+
+Before releasing the gate verify scope membership, effective `pids.max`, `cpu.weight` against the requested value, writable mount bounds reported by the trusted launcher using `os.statvfs` and a successful positive PSS reading. No project import before release. Fail closed if setup or monitoring fails. Sample summed PSS every second and kill the scope above the limit. A short spike can pass this check. Drain stdout, stderr, protocol and weight pipes concurrently from launch through cleanup, independently of exit and monitoring. Bound cleanup even if descendants hold descriptors open. Do not persist scoring diagnostics, including in logs or model instructions.
+
+After `train` returns `None`, require only one nonempty regular `/out/weights` within the limit. Open without following links and verify a single link. After the export record, stream through a dedicated pipe to private host staging. Drain pending protocol records before judging early bytes on the separate pipe. Kill on premature or oversized output. Require completion, zero exit, EOF and a valid byte count. Kill and reap remaining descendants and verify the scope is empty before publication. Hash and size the staged bytes in the hub, flush and atomically rename outside Git. Only verified read-only weights reach a scorer. Never deserialize them in the hub. No download or project file-serving route.
+
+Reserve space for the bounded snapshot, staging and weights before launch. Keep at least 5 GiB free on the data filesystem. Fail on insufficient space or write failure. Keep accepted artifacts and records through archive. Remove scratch, exports, abandoned staging and unreferenced snapshots after recovery. Never delete a finished repo or another job’s files.
+
+Persist the job, input identity, phase and artifact publication intent before relying on them. On startup sweep owned scopes and verify the owned unit listing is empty before taking work. Fail closed on listing or cleanup errors. Reconcile published files against saved sizes and digests. Finish `stopping` first. Keep queued order and terminal records. Restart an interrupted phase with its pinned commit, settings and frozen data. If capture was incomplete, repeat capture and derive the split anew before any project code runs. Never substitute a different completed snapshot or missing artifact.
+
+On training restart increment `attempt` and start a fresh loss series. Retain earlier attempts privately. Resume interrupted validation or final scoring with the published weights. Never retrain an already published successful training phase. Keep a saved score exactly once. Never join points from different attempts.
+
+## Run list
+
+Return exactly these fields.
+
+| Field | Value |
+| --- | --- |
+| `ready` | Boolean. The current clean `main` has a usable project contract. |
+| `reason` | `null` when ready, otherwise `{code, message}` for the first repo or contract problem below. |
+| `active` | Summary of the project’s queued or executing run, including final work, otherwise `null`. |
+| `runs` | Up to 20 summaries, newest Train acceptance first, then ascending `run_id`. |
+| `next` | Last returned `run_id` if another page exists, otherwise `null`. |
+
+`before` continues strictly after that run in the same ordering. Include `active` independently of pagination. An empty project has `runs: []`. Availability does not launch code or scan the full dataset. Missing data can fail preparation.
+
+A summary contains `run_id`, `project_id`, `version`, `created_at`, `head`, `status`, `validation`, `final` and `actions` from the snapshot. Keep history readable when the current repo cannot train.
+
+## Run snapshot
+
+All fields are required. Use `null` for unavailable values and `[]` for empty lists.
+
+| Field | Value |
+| --- | --- |
+| `run_id`, `project_id` | IDs. |
+| `version` | Positive integer. Advance on every visible change, including final work and metric batches. |
+| `created_at`, `updated_at` | Train acceptance and latest visible change. |
+| `started_at`, `finished_at` | First worker start and end of the training job. |
+| `status` | Training job state. |
+| `head` | Full pinned Git commit ID. |
+| `config` | Saved `training.json` object. |
+| `score` | Saved Stage 2 `{metric, direction, margin}`. |
+| `device` | `cpu`. |
+| `split` | For dated data, `{validation_start, final_start, end}` as `YYYY-MM-DD` strings, otherwise `null`. |
+| `data_id` | Digest of the frozen partition manifest, `null` before capture or for synthetic data. |
+| `attempt` | Training launches so far, initially 0. |
+| `metrics` | Ordered `{step, loss}` points for the current training attempt. |
+| `metrics_count` | Total accepted points in this attempt, initially 0. |
+| `output`, `truncated` | Current attempt’s training diagnostics using Stage 3 `tests.output` and `tests.truncated` rules, initially `null` and `false`. Never include scoring diagnostics. |
+| `weights` | `{bytes, sha256}` after publication, otherwise `null`. Digest is 64 lowercase hex digits. |
+| `validation` | Finite validation score or `null`. |
+| `final` | Final job below, otherwise `null`. |
+| `prior_finals` | Count all accepted finals on other runs in this project with the same `(final_start, end)`, regardless of order, outcome or digest. Zero without a split. |
+| `error` | Training job failure below, otherwise `null`. |
+| `actions` | Currently allowed names from `stop`, `final`. |
+
+`final` contains `action_id`, `status`, `created_at`, `started_at`, `finished_at`, `value` and `error`. Use the final job’s times, finite score on success and the same nullable error shape. Only `queued`, `scoring_final`, `stopping`, `completed`, `stopped` and `failed` apply.
+
+List `stop` for a stoppable job and `final` for a completed dated run with saved weights and no previous final request. These reflect run eligibility. Disable Train and Final while list `active` is non-null. Enforce this separately with `run_busy`. Busy changes alone never advance historical versions. On Final acceptance update counts and versions of other runs with that same range atomically.
+
+Save all accepted points up to 10,000 per attempt. Commit pending points at least once a second and at phase end. Return at most 1,000 points in `metrics`. For longer series keep first and last, divide the interior in order into 499 consecutive buckets of as nearly equal size as possible and return the minimum and maximum loss in each in step order. Break ties by earliest step and omit duplicate points. Never average scores or derive validation from the last loss.
+
+## Failures
+
+Use `{"code":"invalid_metrics","message":"Training reported an invalid loss."}`. Return short safe plain text. No raw exceptions, private paths, file contents or scoring output. A failed phase ends its job as `failed`.
+
+| `code` | Cause |
+| --- | --- |
+| `repo_changed`, `repo_error`, `unsafe_path` | Unexpected repo identity, unavailable commit, Git failure or unsafe source. |
+| `data_missing`, `invalid_data`, `data_changed` | Missing partition, invalid input or changed capture. |
+| `sandbox_error` | Isolation, gate, monitoring or cleanup failure. |
+| `timeout`, `resource_limit`, `disk_full` | Time, memory, process, scratch or storage limit. |
+| `invalid_metrics` | Invalid, missing, excessive or out-of-order loss reports. |
+| `invalid_weights` | Missing, unsafe, oversized or changed artifact. |
+| `invalid_score` | Missing, malformed or nonfinite score. |
+| `training_failed`, `scoring_failed` | Import, call or process failure without a more specific cause. |
+| `internal_error` | Unexpected hub failure. |
+
+Prefer an accepted stop, then a detected sandbox or resource failure, then a detected protocol violation, then process failure. Check missing results after normal exit. Retain earlier valid metrics and published artifacts. Never publish a partial score.
+
+## HTTP errors
+
+Apply the first matching check in order. Serialize acceptance, replay, archive and worker transitions. Keep reads free of side effects.
+
+1. Follow Stage 1 access, route and media type checks (`403`, `404`, `415`).
+2. Return `400 invalid_request` for malformed JSON, duplicate, missing or extra fields, wrong types, invalid path or body IDs, invalid versions or targets or unsupported, repeated or invalid query parameters.
+3. Replay a known Train ID for the same project, otherwise `409 run_id_conflict`. Replay a known training action ID for the same run, operation and exact body, otherwise `409 action_id_conflict`.
+4. Missing, pending or archived projects give `404 project_not_found` on list or Train. Unknown runs, runs of archived projects and a cursor outside the specified project give `404 run_not_found`.
+5. For Final alone reject a different version with `409 stale_run`. For Train or Final reject a nonterminal project job with `409 run_busy`. For archive extend Stage 3 `409 project_busy` to include queued and executing training or final work. Keep successful archive repeats.
+6. Reject an unavailable Final or Stop with `409 action_not_allowed`.
+7. For Train check the project marker and clean checkout (`409 repo_changed`), existing `main` and both required files (`409 training_missing`), safe source and size (`409 unsafe_path` or `409 context_limit`), then the configuration (`409 invalid_training_config`). A Git operation failure gives `500 repo_error`. Use the same order for list `reason`. For `training_missing` say “Merge a project with train.py and training.json first. Ask Modify to add training support.”
+
+Unexpected request failures return `500 internal_error`. Once accepted, report background failures in the run. Keep the original POST for uncertain delivery. Refresh on stale decisions. Never transfer a Stop to a later final job.
+
+## Screen and polling
+
+Open Training results with the active job or newest run. Show training diagnostics as literal text with a truncation notice when applicable. Explain that a task or run can block archive. Show **Train**, availability or failure text, state, **Stop**, step and loss, validation and final scores separately, metric and which direction is better. Show the date ranges, CPU, attempt, full commit, saved settings and weight size in details. Use **Past runs** with acceptance time, short commit, state and scores. Load older pages on demand. Selecting a past run never hides the active job’s Stop.
+
+Draw loss against actual step in responsive inline SVG without libraries. Label both axes. Handle no points, one point, equal losses, negative values and very large finite values. Give the chart a text alternative with first, latest and lowest loss and a table of returned points. Label sampled series when `metrics_count > metrics.length`. Use text alongside color, native keyboard controls and polite status announcements for state changes. Preserve focus, open details and scroll position while polling. Stack below Current task at the existing phone breakpoint.
+
+**Score final month** requires confirmation naming the run, dates and `prior_finals`. Explain that repeated use to choose a model makes the month less useful as an independent check. Never trigger it from opening a project, validation, merge or retry of Train.
+
+Refresh the list on open, return to the module, page visibility, merge and accepted actions. Poll active work every two seconds while the project is visible, including final work while top-level `status` stays `completed`. Refresh the list when it ends. Fetch a selected historical snapshot on demand. Keep the latest version per run and ignore stale responses, earlier selections and snapshots older than a receipt. Preserve uncertain requests across navigation. Follow Stage 3 **HTTP errors** for backoff, literal rendering and `403`. Switching projects, closing the page or losing the connection never stops a job.

@@ -1,51 +1,42 @@
-# Stage 4 · Fallback and layer crossing
+# Stage 5 · Training runs
 
-[Scope](../SPEC.md#rules) · [Task API](API.md#stage-4--fallback-and-layer-crossing)
+[Scope](../SPEC.md#training-runs) · [Training API](API.md#stage-5--training-runs)
 
-Done when a simulated refusal sends the unchanged edit request to the next model from the last clean commit.
+Done when a tiny network trains on the Pi’s CPU and its loss curve appears in the project. Reopening the project restores the run, settings, commit, metrics and saved weight details.
 
-## Fallback
+## 1. Define the project interface
 
-Extend the Stage 3 worker, task document, attempt history and Git journal. Keep one worker slot, manual decisions, two fix rounds and the existing merge checks.
+Claude builds the back end first. In network repos the compute layer owns root `training.json` and `train.py`. The hub reads settings without executing code. Inside a sandbox, `train` reports step and loss and writes final weights. A fresh sandbox calls `score` with read-only weights and the first date to evaluate. The project computes the metric defined at creation.
 
-| Writing step | First | Second | Last |
-| --- | --- | --- | --- |
-| Compute | Claude | GPT | Gemini |
-| Visual | GPT | Claude | Gemini |
+Give planning, writing and audit steps the contract, installed packages, limits and a bounded training preview. Keep previews out of web critique. Preserve Stage 4 frozen instructions and fallback. Require small offline tests with invented examples. Older projects remain editable and get migration guidance when training is unavailable.
 
-Each requested layer in each round starts with its owner. Save the complete instruction and clean head before calling it. Give every replacement the same instruction byte for byte, including source, plan, critique and any fix inputs. Keep the layer independent of the model.
+## 2. Freeze the inputs
 
-- Move on for a model’s refusal, invalid output, layer violation, unsafe proposed paths, timeout, model error or a model or proposed edit exceeding context limits.
-- Pause on usage limits or sign-in. Stop on repo changes, Git, sandbox or hub errors, exhausted calls or an input too large to prepare. A broken model CLI, catalogue or login file affects that model. Failure of the shared sandbox stops the task. Planning, critique, votes and audit have no replacement models. Failed tests still go to audit.
-- Reject the whole failed edit. Verify the saved head, task ref, original main, marker and clean checkout before another attempt. No checkout reset is needed because the hub already builds commits privately. Never overwrite changes made by hand.
-- Record each failure against the actual writer. After three failures stop with all three reasons and retain accepted work.
+**Train** pins clean merged `main`, the config and project score. Serialize availability and acceptance with merges. A manual merge starts no job. Export the pinned commit for each phase. A later merge cannot change the run.
 
-Gemini returns the same text file operations as the other writers, with no tools. The hub applies them. Once Gemini has contributed a commit, Claude replaces Gemini for every remaining audit of the cumulative diff and tests. Use the ordinary audit format and call allowance. Fixes still go to the affected layer’s owner.
+Jason supplies local CSVs such as `SPY.csv` outside Git. The hub checks names, file types and each row’s date. During preparation choose the latest month with at least ten distinct dates across the dataset for final scoring. Exclude later rows. Validate on the immediately preceding calendar month and train on everything earlier. Show the actual boundaries even for historical or partial months. Synthetic projects generate independent examples and skip final scoring.
 
-## Crossing layers
+Store three disjoint filtered partitions once per digest. Mount training alone for training, add validation for validation scoring and add the final month only for final scoring. Older rows provide lookback history. Tests and audit check prediction timing, full horizons and training-only scaling saved with the weights. The hub enforces row access but cannot detect future information hidden in a feature.
 
-Allow one crossing request per layer per round, shared by all its writers. A writer includes a reason with its proposed files. Derive the exact outside paths from the operations. Require each outside operation to change its path. Validate the whole proposal and size the complete vote instruction before spending the crossing or granting calls. Include the critique and any fix inputs. Oversized vote instructions fail that writer only.
+**Train** includes validation. **Score final month** requires confirmation showing the dates and all other accepted finals for that range in this project. Explain how repeated use weakens the holdout. Record even failed or stopped requests. Allow one per completed dated run using its original snapshot and weights. Keep final results out of model instructions and automatic comparisons.
 
-Save the proposal and ask the two other models independently, in Claude, GPT, Gemini order, skipping the writer. Both see the identical proposal, reason and source. Neither sees the other vote. Stop at the first no or failed vote. A refusal, malformed answer or model failure counts against permission. A paused voter keeps its place.
+## 3. Run and recover jobs
 
-Two yes votes permit that exact edit at that head once. Recheck it and advance through the existing Git journal. Otherwise reject the whole edit and move to the next writer. A later crossing request in that step fails without another vote. Log the writer, layer, round, head, paths, reason, outcomes including any uncalled voter and decision. Permission never bypasses tests.
+Use one durable FIFO worker for training and scoring, independent of the Barrack worker. Allow one active job per project. Keep archive blocked during either kind of work. Store receipts, phases, attempts, metrics and bounded training diagnostics in SQLite. Keep private snapshots and opaque weights on disk.
 
-If compute committed an approved frontend change this round, tell the visual writer it may return `{"files":[]}` when the visual work is already done. Run the planned visual step and record an empty success without a commit. Only actual Gemini commits change the auditor.
+Extend the test sandbox with a trusted launcher, a separate profile and a verified startup gate. Keep test limits unchanged. This Pi has 15 GiB usable, so allow one test and one training job together. Use four threads, low CPU weight, 64 tasks, 6 GiB watched PSS and separately bounded memory-backed scratch. Allow 90 minutes for training and 15 per score. Claude measured 2.7 seconds for one step of a 3.16M-parameter transformer. That projects to 45 minutes for 1,000 steps before overhead or contention. Include this estimate in project instructions.
 
-## Calls and recovery
+Drain metrics, diagnostics and weights concurrently. Publish verified weights atomically after scope cleanup. Discard scoring diagnostics. Stop targets training or final independently of metric updates. Persist stops before signalling. On restart verify abandoned scopes are gone, reconcile artifacts, finish stops and restart only the interrupted phase. Keep separate loss series per training attempt. Never resume partial weights.
 
-Start at 11 calls. Add one when handing off an edit and one per newly required voter, the second only after a yes. Six possible writing steps give a hard ceiling of **35 calls**. Reserve and charge calls as in Stage 3. Never grant the same allowance twice.
+## 4. Show results in the hub
 
-Use the ordered attempts for each round and layer, linking vote records to their writer. Persist the current writer, frozen input, proposal, votes, next operation and allowances with each transition. Save a returned answer before processing it. Recover pending Git moves first. Resume saved answers and decisions locally. Retry only interrupted calls, on the same model with the same input. Keep the slot during pauses. An accepted cancel wins over late results. It stops calls and probes, abandons pending edits and finishes Stage 3 cleanup.
+GPT fills **Training results** in `frontend/public` beside **Current task**. Keep Train, active status and Stop reachable while browsing **Past runs**. Show validation and final scores separately, metric direction, settings, commit, dates, weights and training diagnostics. Poll through final scoring. Draw loss against step in accessible inline SVG with a summary, sampling notice and values table. Stack panels on phones.
 
-Load existing Stage 2 and Stage 3 tasks, including paused work, pending journals and completed records. Keep original receipts and creation snapshots.
+## 5. Verify before review
 
-## Screen and checks
+- Use temporary repos, a fixed clock, fake CLIs and the real sandbox. Train a seeded CPU linear network for a few steps. Verify live loss, validation, reopen, later merge, changed source data and final scoring from the original inputs.
+- Check the nine-to-ten-date transition, December and January boundaries, historical data, missing months, long lookbacks, future rows, unsafe files, final-only symbols and preview isolation. Verify snapshot reuse and synthetic runs.
+- Exercise FIFO order, concurrent tests and merges, replay, archive, Stop during metric updates, restart at phase boundaries and final requests out of creation order. Check sampled charts, keyboard navigation, phone layout and stale responses.
+- Test read-only mounts with sentinels, broken gates, inherited pipe descriptors, streams larger than pipe buffers, caught report errors, malformed results and reduced resource limits. Use no downloads, paid calls, long jobs or real market data.
 
-Extend **Current task** and **Steps** with the live call allowance, handoffs and reasons, proposed crossings, votes, decisions and actual auditor. Keep existing actions and polling. Leave Training results and Automate unchanged.
-
-Use fake CLIs, temporary repos and real sandboxes. Have Claude return `{"refused":"Cannot make this edit."}` and GPT return valid compute files. Compare their instructions and parent commits. Simulate a crossing with a compute reply containing `frontend/chart.js` and a reason, then script both votes. Check acceptance, denial, malformed votes, pauses and exact path enforcement.
-
-Cover both orders, all failure classes, three failures, Gemini commits through later audits, fix rounds, call boundaries, old tasks, cancellation and restart before and after every new saved transition. Check that rejected edits never move a ref and that changes made by hand survive.
-
-Check empty visual replies with and without a qualifying commit, vote input overflow, an uncalled second voter, model setup versus shared sandbox failures and recovery on either side of a ref move. Verify literal, bounded reasons and all three failures together on the screen.
+Leave Automate, rollback, GPU support and checkpoint resume for later. Stage 6 can compare validation scores on matching inputs. Gemini audits the diff and test results before Jason reviews.
