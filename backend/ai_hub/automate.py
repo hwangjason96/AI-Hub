@@ -44,9 +44,11 @@ REQUEST = "Automate: plan and make the next change towards the goal."
 TIMED = ("weekly_cap", "limit_reached", "usage_unknown")
 PAUSES = (
     "overage", "sign_in_required", "weekly_cap", "limit_reached", "usage_unknown", "repo_changed",
-    "repo_error", "sandbox_error", "data_missing", "invalid_data", "data_changed", "disk_full",
+    "repo_error", "sandbox_error", "gpu_unavailable", "model_missing", "invalid_model", "model_changed",
+    "data_missing", "invalid_data", "data_changed", "disk_full",
     "context_limit", "internal_error", "baseline_failed", "repeated_failures", "run_stopped",
 )  # fmt: skip
+EQUIPMENT = ("gpu_unavailable", "model_missing", "invalid_model", "model_changed")
 MESSAGES = {
     "overage": USAGE["overage"],
     "sign_in_required": "{name} needs a new sign-in on the Pi.",
@@ -112,6 +114,7 @@ class Automate:
         self.workflow = workflow
         self.training = runs
         workflow.auto, workflow.check = self, runs.check
+        workflow.bases = runs.models.available
         store.changed = self.wake
         self.enabled = True  # off in tests that look at other things
         self.event = asyncio.Event()
@@ -324,7 +327,7 @@ class Automate:
         memory = self.cycles.memory(project_id)
         self.cycles.save_memory(project_id, memory | {"failures": []})
         cycle = self.cycles.current(project_id)
-        if cycle and cycle["phase"] == "train":
+        if cycle and cycle["phase"] in ("train", "baseline"):
             run = self.store.runs.load(cycle["run_id"])
             if run and run["status"] == "failed":
                 cycle["run_id"] = str(uuid.uuid4())
@@ -564,8 +567,8 @@ class Automate:
         if cycle and cycle["phase"] != "task":
             # Once merged, a change is trained, scored and perhaps undone even during a pause. That
             # takes no model call, and main is not left with an unscored version for days.
-            await self._follow(cycle)
-            return await self._recheck() or None
+            again = await self._follow(cycle)
+            return await self._recheck() or again
         if wait := await self._recheck():
             return wait
         if self.cycles.setting()["pauses"] or self.stopping():
@@ -677,12 +680,14 @@ class Automate:
             agents.data("edits by Gemini", diffs),
         ])  # fmt: skip
 
-    @staticmethod
-    def _told(cycle: dict) -> dict:
+    def _told(self, cycle: dict) -> dict:
         names = ("number", "started_at", "summary", "outcome", "comparison", "validation", "error",
                  "pending")  # fmt: skip
         before = (cycle["baseline"] or {}).get("validation")
-        return {k: cycle[k] for k in names} | {"validation_before": before}
+        scored = [cycle["run_id"], (cycle["baseline"] or {}).get("run_id")]
+        run = next((run for i in scored if i and (run := self.store.runs.load(i))), None)
+        where = {"device": run["device"], "base_model": run["base_model"]} if run else {}
+        return {k: cycle[k] for k in names} | {"validation_before": before} | where
 
     # Following a cycle
 
@@ -718,7 +723,8 @@ class Automate:
         error = doc["error"] and {k: doc["error"][k] for k in ("code", "message")}
         self._finish(cycle, outcome, error=error)
 
-    async def _follow(self, cycle: dict):
+    async def _follow(self, cycle: dict) -> float | None:
+        """Returns the seconds until the next look, if nothing else calls for one before."""
         if cycle["phase"] == "undo":
             doc = self.tasks.load(cycle["undo_task_id"])
             if doc["status"] == "merged":
@@ -749,10 +755,16 @@ class Automate:
             self._finish(cycle, "stopped")
         elif run["status"] == "failed":
             code = run["error"]["code"]
-            if first:
+            if code == "gpu_busy":  # something else took the card, which says nothing about the change
+                if (wait := until(moment(training.BUSY, run["finished_at"]))) > 0:
+                    return wait
+                cycle["run_id"] = str(uuid.uuid4())
+                with self._saving():
+                    self.cycles.save(cycle)
+            elif first and code not in EQUIPMENT:
                 self.hold("baseline_failed", None, f"{MESSAGES['baseline_failed']} {run['error']['message']}")
                 self._finish(cycle, "failed", error=explain(code))
-            elif code in PROJECT_FAULTS:
+            elif code in PROJECT_FAULTS and not first:
                 cycle["error"] = explain(code)
                 self._undo(cycle)
             else:

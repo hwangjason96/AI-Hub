@@ -22,6 +22,7 @@ The service starts at boot if lingering is on (`loginctl enable-linger`). Settin
 | `AI_HUB_CLAUDE_MODEL`, `AI_HUB_GPT_MODEL`, `AI_HUB_GEMINI_MODEL` | Optional. Otherwise each CLI's default. |
 | `AI_HUB_ALLOW_LOCALHOST=1` | Also accept `http://localhost:PORT`. For tests only. |
 | `AI_HUB_TEST_VENV` | Python environment for project tests, `test-venv` in the data folder by default. |
+| `AI_HUB_GPU_VENV` | The same for training on the graphics card, `gpu-venv` by default. |
 | `AI_HUB_DATA` | Data folder. For tests only. |
 | `AI_HUB_NETWORKS` | Folder for the project repos, `~/networks` by default. For tests only. |
 
@@ -53,6 +54,8 @@ The tests use a fake CLI inside the real sandbox, so they cost no tokens. Projec
 | `runs.py` | Training runs, loss points and sampling in SQLite |
 | `datasets.py` | Checks, splits and freezes a project's CSV files, and previews training rows |
 | `trainbox.py`, `run_training.py` | Runs `train()` and `score()` in a sandbox and takes out the loss and weights |
+| `gpu.py`, `gpu_watch.py`, `gpu_probe.py` | The graphics card: free or not, readings during a job, a test after a failure |
+| `models.py` | Base models: checks, fixed versions |
 | `automate.py` | Automate: the hourly coordinator, comparison, undo, pauses, Off and the report |
 | `cycles.py` | Automate's setting, sessions and cycles in SQLite |
 | `usage.py` | What the three services say about their limits, in one form |
@@ -137,6 +140,28 @@ grep -H . ~/networks/*/.git/ai-hub-project-id
   the first two training rows of each file. It cannot see whether a column already contains
   knowledge of the future, so leave such columns out.
 - **Train** always validates. The final month is used only when you ask for it.
+
+**Graphics card.** A project asks for it in its `training.json` with `"device":"cuda"`. Such a run uses
+`~/.local/share/ai-hub/gpu-venv` instead of `test-venv`. Only it sees the card: three device files and
+two read-only driver folders, without which CUDA finds nothing. Set the environment up once:
+
+```sh
+cd ~/.local/share/ai-hub && python3 -m venv gpu-venv
+gpu-venv/bin/pip install torch==2.14.1 --index-url https://download.pytorch.org/whl/cu130
+gpu-venv/bin/pip install numpy transformers peft accelerate bitsandbytes safetensors
+```
+
+- One job at a time, at most 14 GiB of video memory and 8 GiB of memory. A helper process outside the
+  sandbox reads the card every second. Without readings the job is stopped.
+- If another program uses the card, a run waits in the queue and looks again every 30 seconds. If one
+  appears during a run, that run stops. The hub never touches the other program.
+- After a failure a tiny calculation tells whether the card or the project is to blame.
+
+**Base models** to fine-tune go in `~/.local/share/ai-hub/models/<name>/`: `config.json`, `.safetensors`
+files, tokenizer files and a `released.txt` with the public release date (`YYYY-MM-DD`). No code, links or
+executable files. The first run reads everything once to fix the version, and from then on the folder must
+not change. Give a new version a new name. A base must be older than the month a run validates on. That
+date is all the hub can check, not what the base has read.
 
 **Automate** runs nothing itself. Every hour its coordinator adds an ordinary task and, after the merge,
 an ordinary run, and follows them by the IDs it saved first. After a restart it finds them again. A

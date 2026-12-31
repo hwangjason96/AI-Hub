@@ -46,6 +46,13 @@ def main():
         found = os.statvfs(path)
         sizes[path] = found.f_blocks * found.f_frsize
     send(started=sizes)
+    keywords = {}
+    if given["gpu"]:
+        try:  # if memory runs out, the kernel ends this job before the hub
+            Path("/proc/self/oom_score_adj").write_text("1000")
+        except OSError:
+            pass
+        keywords = {"device": "cuda:0", "base_model": Path("/model") if given["base"] else None}
     # No project code runs until the hub has seen the limits in force.
     if os.read(gate, 1) != b"g":
         sys.exit(1)
@@ -55,10 +62,10 @@ def main():
     try:
         module = importlib.import_module("train")
         if given["phase"] == "train":
-            train(module, given, send, weights_out)
+            train(module, given, send, weights_out, keywords)
         else:
             value = module.score(
-                given["settings"], Path("/data"), Path("/weights"), given["eval_start"]
+                given["settings"], Path("/data"), Path("/weights"), given["eval_start"], **keywords
             )
             try:
                 send(score=number(value))
@@ -70,7 +77,7 @@ def main():
         no_task = isinstance(problem, BlockingIOError) or "can't start new thread" in str(problem)
         if "/out" in given["writable"] and full("/out"):
             send(invalid="weights")
-        elif no_task or full("/tmp"):
+        elif no_task or full("/tmp") or no_video_memory(problem):
             send(invalid="limit")
         finish(1)
     finish(0)
@@ -86,7 +93,11 @@ def finish(code: int):
     os._exit(code)
 
 
-def train(module, given, send, weights_out):
+def no_video_memory(problem: BaseException) -> bool:
+    return any(kind.__name__ == "OutOfMemoryError" for kind in type(problem).__mro__)
+
+
+def train(module, given, send, weights_out, keywords):
     last = count = 0
 
     def report(step, loss):
@@ -105,7 +116,7 @@ def train(module, given, send, weights_out):
         send(step=step, loss=loss)
 
     path = Path("/out/weights")
-    if module.train(given["settings"], Path("/data"), report, path) is not None:
+    if module.train(given["settings"], Path("/data"), report, path, **keywords) is not None:
         raise TypeError("train() must return None")
     file = None
     try:

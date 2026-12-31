@@ -55,7 +55,8 @@ class Boxed:
         if act:
             await act(*args)
 
-    async def train(self, source, data, settings, staging, result, report, tick):
+    async def train(self, source, data, settings, staging, result, report, tick, card=None):
+        self.case.card = card
         self.case.seen = (sorted(data), settings, (source / "train.py").read_text())
         for step, loss in self.case.losses:
             report(step, loss)
@@ -65,7 +66,7 @@ class Boxed:
         staging.write_bytes(WEIGHTS)
         result.bytes, result.sha256 = len(WEIGHTS), hashlib.sha256(WEIGHTS).hexdigest()
 
-    async def score(self, source, data, settings, eval_start, weights, result):
+    async def score(self, source, data, settings, eval_start, weights, result, card=None):
         self.case.seen = (sorted(data), eval_start, weights.read_bytes())
         result.score = 0.25
         await self("score", result)
@@ -170,7 +171,7 @@ class RealRunTest(TrainingCase):
     async def test_train_reopen_and_score_the_final_month(self):
         project_id = await self.ready()
         status, listed = await self.runs(project_id)
-        self.assertEqual((status, listed), (200, {"ready": True, "reason": None, "active": None,
+        self.assertEqual((status, listed), (200, {"ready": True, "reason": None, "active": None, "device": "cpu", "base_model": None,
                                                   "runs": [], "next": None}))  # fmt: skip
         run_id = await self.started(project_id)
         doc = await self.until(run_id, "completed")
@@ -652,7 +653,7 @@ class RequestTest(TrainingCase):
         self.assertEqual(listed["active"]["actions"], ["stop"])
         self.assertEqual(set(listed["active"]), {
             "run_id", "project_id", "version", "created_at", "head", "status", "validation",
-            "final", "actions", "cycle_id"})  # fmt: skip
+            "final", "actions", "cycle_id", "device", "base_model"})  # fmt: skip
 
     async def test_what_cannot_be_trained(self):
         project = await self.made()

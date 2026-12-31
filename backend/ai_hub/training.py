@@ -16,7 +16,7 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import agents
+from . import agents, gpu, models
 from .config import Config
 from .datasets import PARTS, DataError, Datasets, comparison
 from .gitwork import Changed, Git, RepoError, TooLarge, Unsafe
@@ -24,7 +24,7 @@ from .repos import folder, rename_new
 from .runs import STOPPABLE, TERMINAL, actions, job
 from .store import Rejected, Store, now
 from .testbox import SandboxError
-from .trainbox import MAX_WEIGHTS, CheckBox, Result, TrainBox
+from .trainbox import MAX_WEIGHTS, Card, CheckBox, Result, TrainBox
 
 log = logging.getLogger("ai_hub")
 
@@ -32,6 +32,7 @@ FILES = ("train.py", "training.json")
 MAX_CONFIG = 16 << 10
 MAX_DEPTH = 8
 MAX_SOURCE = 16 << 20
+BUSY = 30.0  # seconds between looks at a card that something else uses
 
 MESSAGES = {
     "repo_changed": "The project's repo was changed outside the hub.",
@@ -47,6 +48,7 @@ MESSAGES = {
     "training_failed": "The project's training code failed. See its output.",
     "scoring_failed": "The project's scoring code failed.",
     "internal_error": "The hub had a problem with this run.",
+    **gpu.MESSAGES, **models.MESSAGES,
 }
 
 
@@ -61,6 +63,10 @@ class Failed(Exception):
     def __init__(self, code: str, message: str | None = None):
         super().__init__(code)
         self.code, self.message = code, message or MESSAGES[code]
+
+
+class Busy(Exception):
+    """Something else uses the graphics card. The job stays in the queue."""
 
 
 class Stopped(Exception):
@@ -81,7 +87,13 @@ def read_config(content: bytes) -> dict:
         )
     except RecursionError:
         raise ValueError from None
-    if not isinstance(config, dict) or set(config) != {"data", "settings"}:
+    if not isinstance(config, dict) or set(config) not in (
+        {"data", "settings"}, {"data", "settings", "device", "base_model"},
+    ):  # fmt: skip
+        raise ValueError
+    device, base = placed(config)
+    named = isinstance(base, str) and device == "cuda" and models.NAME.fullmatch(base)
+    if device not in ("cpu", "cuda") or not (base is None or named):
         raise ValueError
     settings = config["settings"]
     if config["data"] not in ("dated_csv", "synthetic") or not isinstance(settings, dict):
@@ -90,6 +102,11 @@ def read_config(content: bytes) -> dict:
         raise ValueError
     _check(settings, 1)
     return config
+
+
+def placed(config: dict) -> tuple[str, str | None]:
+    """The device a project trains on, and its base model."""
+    return config.get("device", "cpu"), config.get("base_model")
 
 
 def _check(value, depth: int):
@@ -123,6 +140,7 @@ class Training:
         self.runs = store.runs
         self.git = git
         self.datasets = datasets
+        self.models = models.Models(config.data, store)
         self.box = TrainBox(config)
         self.check_box = CheckBox(config)
         self.lock = asyncio.Lock()  # one sandbox of this size at a time, jobs and checks together
@@ -168,17 +186,17 @@ class Training:
             before = self.runs.load(before)
             if not before or before["project_id"] != project_id:
                 raise Rejected("run_not_found")
-        reason = None
+        reason = device = base = None
         async with self.git.locks[project_id]:
             try:
-                await self._source(project_id)
+                device, base = placed((await self._source(project_id))[1])
             except Rejected as refused:
                 reason = refused.code
         self.store.require_active(project_id)
         docs, following = self.runs.page(project_id, before)
         active = self.runs.active(project_id)
         return {
-            "ready": not reason, "reason": reason,
+            "ready": not reason, "reason": reason, "device": device, "base_model": base,
             "active": self.runs.summary(active) if active else None,
             "runs": [self.runs.summary(doc) for doc in docs], "next": following,
         }  # fmt: skip
@@ -197,10 +215,49 @@ class Training:
             tree = await self._tree(project_id, head)
             if self._known(project_id, run_id, cycle_id):  # the project may have changed meanwhile
                 return receipt, False
+            look = self._equipment(config)
             score = self.score_of(project_id)
-            self.runs.add(run_id, project_id, now(), head, config, score, tree, cycle_id)
+            self.runs.add(run_id, project_id, now(), head, config, score, tree, cycle_id, look)
         self.wake()
         return receipt, True
+
+    def _equipment(self, config: dict) -> dict | None:
+        """Cheap checks before a request is accepted. Returns the base model's folder as it is now."""
+        device, base = placed(config)
+        if device == "cuda" and gpu.missing(self.config):
+            raise Rejected("gpu_unavailable")
+        try:
+            return self.models.look(base)[0] if base else None
+        except DataError as problem:
+            raise Rejected(problem.code) from None
+
+    def _card(self, config: dict) -> Card | None:
+        device, base = placed(config)
+        return Card(self.models.path(base) if base else None) if device == "cuda" else None
+
+    async def _base(self, config: dict, start: str | None, look: dict | None = None) -> dict:
+        """The {model_id, released} of the base model a run or a score depends on.
+
+        start is the first day to validate on. A base released later may have seen it.
+        """
+        name = placed(config)[1]
+        if not name:
+            return {"model_id": None, "released": None}
+        if look and self.models.look(name)[0] != look:
+            raise DataError("model_changed", MESSAGES["model_changed"])
+        pinned = await self.models.pin(name)
+        if start and not pinned["released"] < start:
+            raise DataError("invalid_model", "The base model was released too late for this data.")
+        return {"model_id": pinned["id"], "released": pinned["released"]}
+
+    def _same_base(self, doc: dict):
+        if doc["model_id"]:
+            self.models.verify({"name": doc["base_model"], "id": doc["model_id"]})
+
+    @staticmethod
+    def _compared(inputs: str, config: dict, model_id: str | None) -> str:
+        """What a score depends on, besides the code. Without a card it reads as in Stage 6."""
+        return inputs if placed(config)[0] == "cpu" else f"{inputs} cuda {model_id}"
 
     def score_of(self, project_id: str) -> dict:
         row = self.store.project_row(project_id)
@@ -242,9 +299,12 @@ class Training:
                 "comparison": await self._comparable(project_id, config)}  # fmt: skip
 
     async def _comparable(self, project_id: str, config: dict) -> str:
-        if config["data"] == "synthetic":
-            return f"seed {config['settings']['seed']}"
-        return await self.datasets.comparison(project_id)
+        if placed(config)[0] == "cuda" and gpu.missing(self.config):
+            raise gpu.trouble("gpu_unavailable")
+        inputs, start = f"seed {config['settings']['seed']}", None
+        if config["data"] == "dated_csv":
+            inputs, start = await self.datasets.comparison(project_id)
+        return self._compared(inputs, config, (await self._base(config, start))["model_id"])
 
     async def identity(self, run: dict) -> tuple[str | None, str | None]:
         """The tree and the comparison hash of a run. Works them out for runs of Stage 5."""
@@ -281,18 +341,14 @@ class Training:
             config = read_config((source / "training.json").read_bytes())
         except ValueError:
             return failed("test_failed", "training.json does not follow the training contract.")
-        if (config["data"], config["settings"]["seed"]) != (before["data"], before["settings"]["seed"]):
-            return failed("test_failed", "This change may not touch data or seed in training.json.")
-        result = Result()
-        with tempfile.TemporaryDirectory(
-            dir=self.config.data, prefix="scratch-", ignore_cleanup_errors=True
-        ) as folder:
-            data = {}
-            if config["data"] == "dated_csv":
-                data = {PARTS[0]: await self.datasets.training_part(project_id, Path(folder))}
-            async with self.lock:
-                staging = Path(folder, "weights")
-                await self.check_box.check(source, data, config["settings"], staging, result)
+        kept = [(c["data"], c["settings"]["seed"], placed(c)) for c in (config, before)]
+        if kept[0] != kept[1]:
+            return failed("test_failed", "This change may not touch data, seed, device or base_model "
+                          "in training.json.")  # fmt: skip
+        while (result := await self._check_once(project_id, source, config)).code == "gpu_busy":
+            if self.store.cycles.setting()["stopping"]:
+                raise gpu.trouble("gpu_busy")
+            await asyncio.sleep(BUSY)
         if not result.code:
             return None
         if result.code == "disk_full":  # not this change's fault
@@ -304,6 +360,30 @@ class Training:
             text = "Training did not report a first loss within 5 minutes."
         code = result.code if result.code in ("timeout", "resource_limit") else "test_failed"
         return failed(code, text, result.output or "") | {"truncated": result.truncated}
+
+    async def _check_once(self, project_id: str, source: Path, config: dict) -> Result:
+        result, start = Result(), None
+        with tempfile.TemporaryDirectory(
+            dir=self.config.data, prefix="scratch-", ignore_cleanup_errors=True
+        ) as folder:
+            data = {}
+            if config["data"] == "dated_csv":
+                part, start = await self.datasets.training_part(project_id, Path(folder))
+                data = {PARTS[0]: part}
+            base = await self._base(config, start) | {"base_model": placed(config)[1]}
+            async with self.lock:
+                self._same_base(base)
+                staging = Path(folder, "weights")
+                try:
+                    await self.check_box.check(
+                        source, data, config["settings"], staging, result, self._card(config)
+                    )
+                except DataError as problem:
+                    if problem.code != "gpu_busy":
+                        raise
+                    result.code = problem.code
+                self._same_base(base)
+        return result
 
     def _find(self, run_id: str) -> dict:
         doc = self.runs.load(run_id)
@@ -334,6 +414,7 @@ class Training:
             raise Rejected("run_busy")
         if "final" not in actions(doc):
             raise Rejected("action_not_allowed")
+        self._equipment(doc["config"])
         at = now()
         doc["final"] = {
             "action_id": action_id, "status": "queued", "created_at": at, "started_at": None,
@@ -384,6 +465,8 @@ class Training:
                 if found := self.runs.next_job():
                     await self._run(found)
                     continue
+            except Busy:
+                wait = BUSY
             except Exception as problem:
                 log.error("training worker: %s", type(problem).__name__)
                 wait = 5
@@ -436,6 +519,8 @@ class Training:
             pass  # the next turn finishes the stop
         except Exception as problem:
             failed = self._reason(problem)
+            if failed.code == "gpu_busy" and status == "queued":
+                raise Busy from None
             log.error("run=%s %s failed: %s (%s)", run_id, status, failed.code,
                       type(problem.__cause__ or problem).__name__)  # fmt: skip
             doc = self.runs.load(run_id)
@@ -490,9 +575,15 @@ class Training:
     # Phases
 
     async def _do_queued(self, run_id: str):
+        await self._free(self.runs.load(run_id))
         doc = self._fresh(run_id)
         doc.update(status="preparing", started_at=now())
         self.runs.save(doc, now())
+
+    async def _free(self, doc: dict):
+        """A job for the card leaves the queue only when it could start."""
+        if doc["device"] == "cuda":
+            await gpu.ready(self.config)
 
     async def _do_preparing(self, run_id: str):
         doc = self._fresh(run_id)
@@ -505,8 +596,10 @@ class Training:
                 compared = await self._thread(
                     comparison, self.datasets.snapshots / data_id, split
                 )
+        base = await self._base(doc["config"], split and split["validation_start"], doc.get("_look"))
+        compared = self._compared(compared, doc["config"], base["model_id"])
         doc = self._fresh(run_id)
-        doc.update(status="training", split=split, data_id=data_id, _comparison=compared)
+        doc.update(status="training", split=split, data_id=data_id, _comparison=compared, **base)
         self.runs.save(doc, now())
 
     async def _export(self, doc: dict, scratch: Path) -> Path:
@@ -552,16 +645,18 @@ class Training:
             result, self.points = Result(), []
             try:
                 async with self.lock:
+                    self._same_base(doc)
                     await self.box.train(
                         source, data, doc["config"]["settings"], self._staging(run_id), result,
                         lambda step, loss: self.points.append((step, loss)),
-                        lambda: self._flush(run_id),
+                        lambda: self._flush(run_id), self._card(doc["config"]),
                     )  # fmt: skip
             finally:
                 self._flush(run_id, result)
         self._fresh(run_id)
         if result.code:
             raise Failed(result.code)
+        self._same_base(doc)
         await self._thread(self._sync)  # the file's name must outlive a power cut too
         doc = self._fresh(run_id)
         doc["_publish"] = {"bytes": result.bytes, "sha256": result.sha256}
@@ -572,10 +667,16 @@ class Training:
         points, self.points = self.points, []
         doc = self.runs.load(run_id)
         if result:
-            doc.update(output=result.output, truncated=result.truncated)
+            doc.update(output=result.output, truncated=result.truncated,
+                       peak_vram_mib=self._peak(doc, result))  # fmt: skip
         if points or result:
             doc["metrics_count"] += len(points)
             self.runs.save(doc, now(), points=points)
+
+    @staticmethod
+    def _peak(doc: dict, result: Result) -> int | None:
+        found = [peak for peak in (doc["peak_vram_mib"], result.peak_vram_mib) if peak is not None]
+        return max(found, default=None)
 
     def _staging(self, run_id: str) -> Path:
         return self.weights / f".staging-{run_id}"
@@ -607,24 +708,27 @@ class Training:
             return False
 
     async def _do_validating(self, run_id: str):
-        value = await self._score(self._fresh(run_id), PARTS[:2], "validation_start")
+        result = await self._score(self._fresh(run_id), PARTS[:2], "validation_start")
         doc = self._fresh(run_id)
-        doc.update(status="completed", validation=value, finished_at=now())
+        doc.update(status="completed", validation=result.score, finished_at=now(),
+                   peak_vram_mib=self._peak(doc, result))  # fmt: skip
         self.runs.save(doc, now())
         log.info("run=%s completed", run_id)
 
     async def _final(self, run_id: str, status: str):
         doc = self._fresh(run_id, "final")
         if status == "queued":
+            await self._free(doc)
+            doc = self._fresh(run_id, "final")
             doc["final"].update(status="scoring_final", started_at=now())
             self.runs.save(doc, now())
             return
-        value = await self._score(doc, PARTS, "final_start")
+        value = (await self._score(doc, PARTS, "final_start")).score
         doc = self._fresh(run_id, "final")
         doc["final"].update(status="completed", value=value, finished_at=now())
         self.runs.save(doc, now())
 
-    async def _score(self, doc: dict, parts: tuple[str, ...], start: str) -> float:
+    async def _score(self, doc: dict, parts: tuple[str, ...], start: str) -> Result:
         weights = self.weights / doc["run_id"]
         try:
             intact = await self._thread(hash_file, weights) == doc["weights"]
@@ -639,10 +743,13 @@ class Training:
             eval_start = doc["split"] and doc["split"][start]
             settings = doc["config"]["settings"]
             async with self.lock:
-                await self.box.score(source, data, settings, eval_start, weights, result)
+                self._same_base(doc)
+                await self.box.score(source, data, settings, eval_start, weights, result,
+                                     self._card(doc["config"]))  # fmt: skip
         if result.code:
             raise Failed(result.code)
-        return result.score
+        self._same_base(doc)
+        return result
 
     async def _end_stop(self, run_id: str, target: str):
         doc = self.runs.load(run_id)

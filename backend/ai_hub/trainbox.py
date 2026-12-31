@@ -16,16 +16,19 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import gpu
 from .agents import unique
 from .run_training import MAX_POINTS, MAX_STEP, number
 from .testbox import MEMORY, SandboxError, TestBox, uninterrupted, user_bus
 
 SCRIPT = Path(__file__).with_name("run_training.py")
+PROBE = Path(__file__).with_name("gpu_probe.py")
 SCRATCH = 512 << 20
 MAX_WEIGHTS = 256 << 20
 MAX_LINE = 256
 MAX_LINES = 2 << 20
 CPU_WEIGHT = 10  # of 100 by default
+GPU_JOB = 8 << 30  # of memory, with a base model mapped into it
 
 
 @dataclass
@@ -38,6 +41,14 @@ class Result:
     bytes: int = 0
     sha256: str = ""
     score: float | None = None
+    peak_vram_mib: int | None = None
+
+
+@dataclass
+class Card:
+    """A job for the graphics card, with the folder of its base model if it has one."""
+
+    base: Path | None = None
 
 
 class Protocol:
@@ -128,6 +139,7 @@ class TrainBox(TestBox):
     def __init__(self, config):
         super().__init__(config)
         self.memory = 3 * MEMORY
+        self.gpu_memory = GPU_JOB
         self.scratch = SCRATCH
         self.weights = MAX_WEIGHTS
 
@@ -145,15 +157,15 @@ class TrainBox(TestBox):
     def _limits(self):
         return super()._limits() | {"cpu.weight": str(CPU_WEIGHT)}
 
-    async def train(self, project, data, settings, staging: Path, result, report, tick):
+    async def train(self, project, data, settings, staging: Path, result, report, tick, card=None):
         """Fills in the result. The weights are in staging if it has no code."""
         seconds = self.config.train_timeout
-        await self._job(project, data, settings, None, None, staging, result, report, tick, seconds)
+        await self._job(project, data, settings, None, None, staging, result, report, tick, seconds, card)
 
-    async def score(self, project, data, settings, eval_start, weights: Path, result):
+    async def score(self, project, data, settings, eval_start, weights: Path, result, card=None):
         seconds = self.config.score_timeout
         await self._job(
-            project, data, settings, eval_start, weights, None, result, None, None, seconds
+            project, data, settings, eval_start, weights, None, result, None, None, seconds, card
         )
 
     async def _job(self, *args):
@@ -162,13 +174,62 @@ class TrainBox(TestBox):
         except OSError as problem:
             raise SandboxError("the training job failed") from problem
 
-    async def _launch(
-        self, project, data, settings, eval_start, weights, staging, result, report, tick, seconds
-    ):
-        if not (self.config.test_venv / "bin/python").exists():
+    async def _launch(self, *args):
+        *_, card = args
+        unit = f"{self.prefix}{uuid.uuid4().hex}.scope"
+        if not card:
+            return await self._sandboxed(unit, None, *args)
+        if gpu.missing(self.config):
+            raise gpu.trouble("gpu_unavailable")
+        watch = gpu.Watch(self.config, unit)
+        try:
+            await watch.start()
+            await watch.free()
+            await self._sandboxed(unit, watch, *args)
+        finally:
+            await uninterrupted(watch.close())
+        result = args[6]
+        if result.code in ("training_failed", "scoring_failed") and not await self._works():
+            raise gpu.trouble("gpu_unavailable")
+
+    def _for_card(self, base: Path | None) -> dict:
+        """What the sandbox shows of the graphics card, and nothing more."""
+        mounts = [part for path in gpu.DRIVER for part in ("--ro-bind", path, path)]
+        if base:
+            mounts += ["--ro-bind", str(base), "/model"]
+        return {"mounts": mounts, "venv": self.config.gpu_venv, "devices": gpu.DEVICES,
+                "environment": gpu.ENVIRONMENT}  # fmt: skip
+
+    async def _works(self) -> bool:
+        """Whether the card still calculates, tried without any project code."""
+        unit = f"{self.prefix}{uuid.uuid4().hex}.scope"
+        shown = self._for_card(None)
+        command = self._command(
+            unit, PROBE.parent, PROBE, [], ["--size", str(self.scratch), "--tmpfs", "/tmp", *shown.pop("mounts")],
+            **shown,
+        )  # fmt: skip
+        process = await asyncio.create_subprocess_exec(
+            *command, env=user_bus(), stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+            start_new_session=True,
+        )  # fmt: skip
+        try:
+            async with asyncio.timeout(60):
+                return await process.wait() == 0
+        except TimeoutError:
+            return False
+        finally:
+            self._kill(process, None)
+            await uninterrupted(self._forget(unit))
+            await uninterrupted(process.wait())
+
+    async def _sandboxed(
+        self, unit, watch, project, data, settings, eval_start, weights, staging, result, report,
+        tick, seconds, card,
+    ):  # fmt: skip
+        if not card and not (self.config.test_venv / "bin/python").exists():
             raise SandboxError("no test environment")
         training = staging is not None
-        unit = f"{self.prefix}{uuid.uuid4().hex}.scope"
         writable = {"/tmp": self.scratch} | ({"/out": self.weights} if training else {})
         mounts = ["--dir", "/data"]
         for path, size in writable.items():
@@ -177,6 +238,9 @@ class TrainBox(TestBox):
             mounts += ["--ro-bind", str(folder), f"/data/{name}"]
         if weights:
             mounts += ["--ro-bind", str(weights), "/weights"]
+
+        shown = self._for_card(card.base) if card else {"mounts": []}
+        mounts += shown.pop("mounts")
 
         proto, stop_copy = Protocol(training, report), threading.Event()
         if self.first_loss:
@@ -193,10 +257,11 @@ class TrainBox(TestBox):
                 "phase": "train" if training else "score", "settings": settings,
                 "eval_start": eval_start, "writable": list(writable), "report": theirs[0],
                 "gate": theirs[1], "weights_out": theirs[2] if training else None,
+                "gpu": bool(card), "base": bool(card and card.base),
             }  # fmt: skip
             command = self._command(
                 unit, project, SCRIPT, [json.dumps(given)], mounts,
-                ("-p", f"CPUWeight={CPU_WEIGHT}"),
+                ("-p", f"CPUWeight={CPU_WEIGHT}"), **shown,
             )  # fmt: skip
             process = await asyncio.create_subprocess_exec(
                 *command, pass_fds=theirs, env=user_bus(), stdin=asyncio.subprocess.DEVNULL,
@@ -229,11 +294,17 @@ class TrainBox(TestBox):
             await self._at_gate(process, group, proto, writable)
             os.write(release, b"g")
             released = True
-            stopped = await self._watch(process, group, seconds, proto.trouble, tick)
+            stopped = await self._watch(
+                process, group, seconds, proto.trouble, tick, self.gpu_memory if card else None,
+                watch and watch.check,
+            )
         finally:
             os.close(release)
             unused = None if released else unit
             await uninterrupted(self._end_all(process, group, reading, stop_copy, proto, unused))
+            if watch:
+                await uninterrupted(watch.left())
+                result.peak_vram_mib = watch.peak
             # Before the gate opens, the output is the sandbox's own and may name private folders.
             if training and released:
                 output, result.truncated = reading["output"].result()
@@ -242,14 +313,14 @@ class TrainBox(TestBox):
         if training:
             result.bytes, result.sha256 = reading["weights"].result()
         result.score = proto.score
-        if self.first_loss and proto.count and not proto.code:
+        if self.first_loss and proto.count and not proto.code and not stopped:
             return
         result.code = stopped or self._judge(proto, process.returncode, training, result.bytes)
 
-    async def check(self, project, data, settings, staging: Path, result):
+    async def check(self, project, data, settings, staging: Path, result, card=None):
         """Whether training reports a first loss in time."""
         seconds = self.config.check_timeout
-        await self._job(project, data, settings, None, None, staging, result, None, None, seconds)
+        await self._job(project, data, settings, None, None, staging, result, None, None, seconds, card)
 
     async def _end_all(self, process, group, reading: dict, stop_copy, proto: Protocol, unused):
         """Afterwards no process, reader or thread of this job is left."""

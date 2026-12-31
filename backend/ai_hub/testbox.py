@@ -86,11 +86,12 @@ class TestBox:
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20,
         )  # fmt: skip
 
-    def packages(self) -> dict[str, str]:
+    @staticmethod
+    def packages(venv: Path, wanted=("torch", "numpy")) -> dict[str, str]:
         found = {}
-        for info in self.config.test_venv.glob("lib/python3*/site-packages/*.dist-info"):
+        for info in venv.glob("lib/python3*/site-packages/*.dist-info"):
             name, version = info.name.removesuffix(".dist-info").split("-", 1)
-            if name in ("torch", "numpy"):
+            if name in wanted:
                 found[name] = version
         return found
 
@@ -106,8 +107,9 @@ class TestBox:
 
     def _command(
         self, unit: str, project: Path, script: Path, args: list[str], mounts: list[str],
-        properties=(),
+        properties=(), venv: Path | None = None, devices=(), environment={},
     ) -> list[str]:  # fmt: skip
+        card = [part for path in devices for part in ("--dev-bind", path, path)]
         cmd = [
             "systemd-run", "--user", "--scope", "--quiet", "--collect", f"--unit={unit}",
             "-p", f"TasksMax={TASKS}", *properties, "--",
@@ -115,17 +117,17 @@ class TestBox:
             "--clearenv", "--ro-bind", "/usr", "/usr",
             "--symlink", "usr/bin", "/bin", "--symlink", "usr/sbin", "/sbin",
             "--symlink", "usr/lib", "/lib",
-            "--proc", "/proc", "--dev", "/dev", "--remount-ro", "/dev", *mounts,
+            "--proc", "/proc", "--dev", "/dev", *card, "--remount-ro", "/dev", *mounts,
             "--ro-bind-try", "/etc/ld.so.cache", "/etc/ld.so.cache",
             "--ro-bind-try", "/etc/localtime", "/etc/localtime",
-            "--ro-bind", str(self.config.test_venv), "/opt/venv",
+            "--ro-bind", str(venv or self.config.test_venv), "/opt/venv",
             "--ro-bind", str(script), f"/opt/{script.name}",
             "--ro-bind", str(project), "/project", "--chdir", "/project",
             "--remount-ro", "/",
         ]  # fmt: skip
         for key, value in {
             "HOME": "/tmp", "PATH": "/usr/bin", "LANG": "C.UTF-8", "TMPDIR": "/tmp",
-            "OMP_NUM_THREADS": "4", "OPENBLAS_NUM_THREADS": "4",
+            "OMP_NUM_THREADS": "4", "OPENBLAS_NUM_THREADS": "4", **environment,
         }.items():  # fmt: skip
             cmd += ["--setenv", key, value]
         return cmd + ["--", "/opt/venv/bin/python", "-I", "-B", f"/opt/{script.name}", *args]
@@ -249,8 +251,9 @@ class TestBox:
         raise SandboxError("memory cannot be watched")
 
     async def _watch(
-        self, process, group: Path, seconds: float | None = None, trouble=None, tick=None
-    ) -> str | None:
+        self, process, group: Path, seconds: float | None = None, trouble=None, tick=None,
+        memory: int | None = None, more=None,
+    ) -> str | None:  # fmt: skip
         """Wait for the end, or for the trouble event. Returns the limit that was passed, if any."""
         deadline = time.monotonic() + (seconds or self.config.test_timeout)
         waiting = {asyncio.ensure_future(process.wait())}
@@ -274,8 +277,10 @@ class TestBox:
                     continue  # the scope is ending
                 except (OSError, ValueError) as problem:
                     raise SandboxError("memory cannot be watched") from problem
-                if used > self.memory:
+                if used > (memory or self.memory):
                     return "resource_limit"
+                if more and (reason := more()):
+                    return reason
         finally:
             for one in waiting:
                 one.cancel()

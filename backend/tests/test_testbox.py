@@ -61,7 +61,7 @@ class BoxTest(unittest.IsolatedAsyncioTestCase):
         result = await self.expect("passed", None)
         self.assertIn("Ran 2 tests", result["output"])
         self.assertEqual((result["exit_code"], result["truncated"]), (0, False))
-        self.assertEqual(set(self.box.packages()), {"torch", "numpy"})
+        self.assertEqual(set(self.box.packages(VENV)), {"torch", "numpy"})
 
     async def test_isolation(self):
         (self.home / "photo").write_text("private")

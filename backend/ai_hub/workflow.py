@@ -17,7 +17,7 @@ import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from . import agents
+from . import agents, gpu
 from .agents import NAMES, WRITERS, ModelFailed, Stop, failure
 from .config import Config
 from .datasets import DataError, Datasets
@@ -33,7 +33,8 @@ AFTER = {"compute": "visual", "visual": "tests"}
 # Trouble that is not the change's fault. Automate waits for you instead of failing the task.
 HOLDS = {
     "repo_changed", "repo_error", "sandbox_error", "data_missing", "invalid_data", "data_changed",
-    "disk_full", "context_limit", "internal_error",
+    "disk_full", "context_limit", "internal_error", "gpu_busy", "gpu_unavailable", "model_missing",
+    "invalid_model", "model_changed",
 }  # fmt: skip
 OPEN = ("running", "waiting")
 
@@ -59,6 +60,7 @@ class Workflow:
         self.box = TestBox(config)
         self.auto = None  # Automate, which clears each step of its own tasks
         self.check = None  # Training.check
+        self.bases = list  # the base models that may be named to the models
         self.enabled = True  # off in tests that look at other things
         self.started = time.time()
         self.event = asyncio.Event()
@@ -483,7 +485,11 @@ class Workflow:
     async def _instruction(self, doc: dict) -> str:
         row, project = self._project(doc)
         files = await self._thread(self.git.files, project, doc["head"])
-        env = agents.environment(self.box.packages(), self.config.python)
+        env = agents.environment(self.box.packages(self.config.test_venv), self.config.python)
+        if not gpu.missing(self.config):
+            env += "\n\n" + agents.card(
+                self.box.packages(self.config.gpu_venv, agents.GPU_PACKAGES), self.bases()
+            )
         source = agents.snapshot(files)
         notes = self.tasks.payload(doc["task_id"], "cycle")
         return agents.instruction(doc["step"], doc, row, source, env, doc.get("_data"), notes)

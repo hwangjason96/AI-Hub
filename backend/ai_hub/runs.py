@@ -17,10 +17,11 @@ EMPTY = {
     "started_at": None, "finished_at": None, "config": None, "score": None, "device": "cpu",
     "split": None, "data_id": None, "attempt": 0, "metrics_count": 0, "output": None,
     "truncated": False, "weights": None, "validation": None, "final": None, "error": None,
-    "cycle_id": None,
+    "cycle_id": None, "base_model": None, "model_id": None, "released": None, "peak_vram_mib": None,
 }  # fmt: skip
 SUMMARY = (
     "run_id", "project_id", "version", "created_at", "head", "status", "validation", "final", "cycle_id",
+    "device", "base_model",
 )  # fmt: skip
 
 TABLES = """
@@ -174,9 +175,10 @@ class Runs:
 
     def add(
         self, run_id: str, project_id: str, at: str, head: str, config: dict, score: dict,
-        tree: str | None = None, cycle_id: str | None = None,
+        tree: str | None = None, cycle_id: str | None = None, look: dict | None = None,
     ):  # fmt: skip
-        doc = {"config": config, "score": score, "cycle_id": cycle_id, "_tree": tree}
+        doc = {"config": config, "score": score, "cycle_id": cycle_id, "_tree": tree, "_look": look,
+               **{k: config[k] for k in ("device", "base_model") if k in config}}  # fmt: skip
         with self.db:
             self.store._begin()
             self.db.execute(

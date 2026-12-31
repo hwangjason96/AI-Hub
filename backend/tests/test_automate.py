@@ -59,15 +59,16 @@ class AutoCase(TaskCase, TrainingCase):
             hub.store.save_usage("claude", case.quota["claude"])
             return Outcome(text="OK", worked=True)
 
-        async def check(project, data, settings, staging, result):
+        async def check(project, data, settings, staging, result, card=None):
             case.checked += 1
+            case.card = card
             case.check_data = {k: sorted(p.name for p in v.iterdir()) for k, v in data.items()}
             found = case.checks.pop(0) if len(case.checks) > 1 else case.checks[0]
             if isinstance(found, Exception):
                 raise found
             result.code, result.output = found, "check output"
 
-        async def score(source, data, settings, eval_start, weights, result):
+        async def score(source, data, settings, eval_start, weights, result, card=None):
             case.seen = sorted(data)
             result.score = case.scores.pop(0) if len(case.scores) > 1 else case.scores[0]
 

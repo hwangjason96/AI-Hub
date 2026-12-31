@@ -121,7 +121,7 @@ def environment(packages: dict[str, str], python: str) -> str:
 - At least one test must run and not be skipped. No packages can be installed."""
 
 
-TRAINING = """Training contract. The hub trains the merged project itself, on this Pi's CPU, from two files
+TRAINING = """Training contract. The hub trains the merged project itself, on this Pi, from two files
 at the repo root. Both belong to the compute layer.
 training.json is one JSON object of at most 16 KiB with exactly these fields:
 {"data":"dated_csv" or "synthetic","settings":{"seed":42,"steps":100,...}}
@@ -147,7 +147,7 @@ def score(settings, data, weights, eval_start): ...       # returns one finite P
 - A prediction may use only what was known before its target. Never invent examples to stand in for
   missing market data.
 - Limits: 90 minutes to train, 15 to score, 4 threads, 6 GiB of memory, 64 processes or threads and
-  512 MiB in /tmp. No network, GPU, subprocesses or DataLoader workers. One training step of a
+  512 MiB in /tmp. No network, subprocesses or DataLoader workers. One training step of a
   3.16M-parameter transformer (batch 64, 64 days) took 2.7 seconds here. Plan for half the time limit.
 - Tests never see the data folder. Include a small, quick unittest with invented CSV files that runs
   train() and score() end to end, checks the reports and that weights reload, and, for dated
@@ -166,7 +166,7 @@ training with the changed code and stops it at the first loss. The first report(
 5 minutes of the start, data loading included. After the merge it trains fully and scores the
 validation month. A worse score undoes the change.
 - Never change what score() measures, the metric's meaning, its horizon, or how evaluation examples
-  are made or chosen. Keep data and seed in training.json as they are."""
+  are made or chosen. Keep data, seed, device and base_model in training.json as they are."""
 MINOR_EDIT = """If verdict is pass, you may also fix one minor finding yourself. Add a third field "minor_edit":
 {"finding":0,"files":[{"path":"...","text":"complete new content"}]}, or null. finding is the index of a
 minor finding in findings, and files holds exactly the one existing text file named in its path. The
@@ -183,6 +183,37 @@ PREVIEW_RULE = (
     "The training data preview shows only rows the project may train on. Never copy its records into "
     "files, replies or searches. Later rows exist but are kept from everyone."
 )
+
+
+GPU_PACKAGES = ("torch", "numpy", "transformers", "peft", "bitsandbytes", "accelerate", "safetensors")
+
+
+def card(packages: dict[str, str], bases: list[dict]) -> str:
+    """The training contract's part for the graphics card."""
+    versions = ", ".join(f"{k} {v}" for k, v in sorted(packages.items()))
+    return f"""Training on the graphics card, if the project needs it: a CUDA card with 16 GiB. To use it,
+training.json has exactly two more fields, "device":"cuda" and "base_model":null or a name from the
+list below. Without them the project trains on the CPU. Use the card for networks of about a million
+parameters or more, and always for a base model.
+- Both entry points then get two more keyword arguments, so give them defaults:
+  def train(settings, data, report, weights, device="cpu", base_model=None)
+  def score(settings, data, weights, eval_start, device="cpu", base_model=None)
+  device is "cuda:0". base_model is pathlib.Path("/model"), a read-only folder, or None.
+- Packages for these runs: {versions}. Nothing else and no network, so never download. The project's
+  tests still run on the CPU without the packages that are not in the test environment: import those
+  inside functions, and test with a tiny substitute for the base model.
+- Put the network and every batch on device and seed CUDA too. Report real losses after updates.
+- Limits: 14 GiB of video memory, 8 GiB of memory, otherwise as in the training contract. One training
+  step of a 3.16M-parameter transformer (batch 64, 64 days) took 15.4 ms.
+- Base models: {json.dumps(bases, ensure_ascii=False)}
+- Load a base with local_files_only=True, trust_remote_code=False, device_map={{"": device}} and
+  dtype=torch.bfloat16. If it is stored in 4 bit, give no quantization settings, else use NF4. Freeze
+  it and train LoRA adapters: prepare_model_for_kbit_training with gradient checkpointing, then
+  get_peft_model. Call model.train(), or checkpointing stays off and memory runs out. Keep batches
+  small and sequences short: with Qwen3-8B in 4 bit and r=8, 16 sequences of 256 tokens took 5.3
+  seconds a step and 10 GiB, 4 sequences 1.3 seconds. Loading it takes 20 seconds.
+- Save only the adapter tensors and what was fitted. score() builds base and adapters again and loads
+  that state with map_location="cpu", weights_only=True. Never save or merge the base."""
 
 
 def data(name: str, value) -> str:

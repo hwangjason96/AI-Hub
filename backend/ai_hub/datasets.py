@@ -210,17 +210,17 @@ class Datasets:
             state = "cannot be read"
         return {"notice": f"The project's data folder {state}."}
 
-    async def comparison(self, project_id: str) -> str:
-        """The comparison hash of the data as it is now."""
+    async def comparison(self, project_id: str) -> tuple[str, str]:
+        """The comparison hash of the data as it is now, and the first day to validate on."""
         with self._private() as scratch:
             split, parts = await in_thread(self._split, project_id, scratch)
-            return await asyncio.to_thread(comparison, parts, split)
+            return await asyncio.to_thread(comparison, parts, split), split["validation_start"]
 
-    async def training_part(self, project_id: str, scratch: Path) -> Path:
-        _, parts = await in_thread(self._split, project_id, scratch)
+    async def training_part(self, project_id: str, scratch: Path) -> tuple[Path, str]:
+        split, parts = await in_thread(self._split, project_id, scratch)
         for part in PARTS[1:]:
             shutil.rmtree(parts / part)
-        return parts / PARTS[0]
+        return parts / PARTS[0], split["validation_start"]
 
     @contextmanager
     def _private(self):

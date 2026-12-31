@@ -27,6 +27,8 @@ class Config:
     score_timeout: float = 15 * 60  # seconds for one scoring
     check_timeout: float = 5 * 60  # seconds until training must report its first loss
     test_venv: Path | None = None  # what project tests can import
+    gpu_venv: Path | None = None  # the same for training on the graphics card
+    gpu_python: str = "/usr/bin/python3"  # runs the helper that reads the card
     python: str = platform.python_version()
     retry_delay: float = 2
     quick: float = 15  # an error slower than this is not retried
@@ -45,6 +47,7 @@ class Config:
         self.data = self.data or self.home / ".local/share/ai-hub"
         self.networks = self.networks or self.home / "networks"
         self.test_venv = self.test_venv or self.data / "test-venv"
+        self.gpu_venv = self.gpu_venv or self.data / "gpu-venv"
         if not Path(self.bwrap).is_file():
             raise ValueError(f"{self.bwrap} is missing. Run: sudo apt install bubblewrap")
         bin_dir = self.home / ".local/bin"
@@ -61,6 +64,7 @@ class Config:
             data=Path(env("AI_HUB_DATA")) if env("AI_HUB_DATA") else None,
             networks=Path(env("AI_HUB_NETWORKS")) if env("AI_HUB_NETWORKS") else None,
             test_venv=Path(env("AI_HUB_TEST_VENV")) if env("AI_HUB_TEST_VENV") else None,
+            gpu_venv=Path(env("AI_HUB_GPU_VENV")) if env("AI_HUB_GPU_VENV") else None,
             timeout=float(env("AI_HUB_TIMEOUT", "300")),
             models={m: v for m in MODELS if (v := env(f"AI_HUB_{m.upper()}_MODEL"))},
         )
