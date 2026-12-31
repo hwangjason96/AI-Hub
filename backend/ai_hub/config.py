@@ -17,11 +17,13 @@ class Config:
     allow_localhost: bool = False  # tests only
     home: Path = field(default_factory=Path.home)
     data: Path | None = None
+    networks: Path | None = None  # one Git repo per project
     public: Path = REPO / "frontend/public"
     timeout: float = 300  # seconds per answer, including the one retry
     retry_delay: float = 2
     quick: float = 15  # an error slower than this is not retried
     bwrap: str = BWRAP
+    git: str = "/usr/bin/git"
     binaries: dict[str, str] = field(default_factory=dict)
     models: dict[str, str] = field(default_factory=dict)
 
@@ -33,6 +35,7 @@ class Config:
         if not self.host and not self.allow_localhost:
             raise ValueError("Set AI_HUB_HOST, or AI_HUB_ALLOW_LOCALHOST=1 for tests")
         self.data = self.data or self.home / ".local/share/ai-hub"
+        self.networks = self.networks or self.home / "networks"
         if not Path(self.bwrap).is_file():
             raise ValueError(f"{self.bwrap} is missing. Run: sudo apt install bubblewrap")
         bin_dir = self.home / ".local/bin"
@@ -47,6 +50,7 @@ class Config:
             port=int(env("AI_HUB_PORT", "8787")),
             allow_localhost=env("AI_HUB_ALLOW_LOCALHOST") == "1",
             data=Path(env("AI_HUB_DATA")) if env("AI_HUB_DATA") else None,
+            networks=Path(env("AI_HUB_NETWORKS")) if env("AI_HUB_NETWORKS") else None,
             timeout=float(env("AI_HUB_TIMEOUT", "300")),
             models={m: v for m in MODELS if (v := env(f"AI_HUB_{m.upper()}_MODEL"))},
         )

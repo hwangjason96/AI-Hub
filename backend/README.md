@@ -1,6 +1,6 @@
 # AI-Hub back end
 
-Python service for Stage 1 (LLM Chat). The contract is [`frontend/API.md`](../frontend/API.md).
+Python service for LLM Chat and Barrack projects. The contract is [`frontend/API.md`](../frontend/API.md).
 
 ## Run
 
@@ -22,6 +22,7 @@ The service starts at boot if lingering is on (`loginctl enable-linger`). Settin
 | `AI_HUB_CLAUDE_MODEL`, `AI_HUB_GPT_MODEL`, `AI_HUB_GEMINI_MODEL` | Optional. Otherwise each CLI's default. |
 | `AI_HUB_ALLOW_LOCALHOST=1` | Also accept `http://localhost:PORT`. For tests only. |
 | `AI_HUB_DATA` | Data folder. For tests only. |
+| `AI_HUB_NETWORKS` | Folder for the project repos, `~/networks` by default. For tests only. |
 
 ## Test
 
@@ -29,7 +30,7 @@ The service starts at boot if lingering is on (`loginctl enable-linger`). Settin
 cd backend && .venv/bin/python -m unittest
 ```
 
-The tests use a fake CLI inside the real sandbox, so they cost no tokens.
+The tests use a fake CLI inside the real sandbox, so they cost no tokens. Projects are created in a temporary home, never in `~/networks`.
 
 ## How it works
 
@@ -38,6 +39,8 @@ The tests use a fake CLI inside the real sandbox, so they cost no tokens.
 | `app.py` | HTTP: access rules, validation, error order, static files |
 | `store.py` | SQLite |
 | `runner.py` | Runs the three calls, retry, timeout, saved sessions, restart recovery |
+| `projects.py` | Creates a project, finishes or undoes an interrupted one, picks colors |
+| `repos.py` | Git repos and every file operation under `~/networks` |
 | `providers.py` | Each CLI's flags, output format and error wording |
 | `sandbox.py` | The bubblewrap command line |
 
@@ -62,3 +65,10 @@ interrupted call therefore leaves nothing behind, and its prompt is sent with th
 
 **Retry.** A connection or server error (such as 404, 500 or 503) within 15 seconds is retried
 once. Rate limits, timeouts, sign-in problems, full contexts and empty answers are not.
+
+**Projects.** Creation runs one at a time: a pending row reserves the name and color, the repo is
+built in `~/networks/.staging/<project_id>`, renamed into place, then registered. After a failure,
+a retry or a restart the hub looks at the disk. A finished repo carrying the right ID in
+`.git/ai-hub-project-id` is registered, anything else in that staging folder is deleted. If it
+can't tell, for example because a folder became a symlink, it changes nothing, logs an error and
+keeps the name reserved until the next retry or restart.

@@ -2,21 +2,31 @@
 
 import json
 import logging
+import math
 import re
 
 from aiohttp import web
 
 from .config import Config
+from .projects import Projects
+from .repos import Repos
 from .runner import Runner
 from .store import Rejected, Store
 
 log = logging.getLogger("ai_hub")
 
 MAX_PROMPT = 16_000
+MAX_NAME, MAX_GOAL, MAX_METRIC = 64, 16_000, 128
 # Only protects memory. It is far above any real request, because a body that is not read
 # in full cannot be validated, and invalid_request comes before prompt_too_long.
 MAX_BODY = 16 << 20
 UUID4 = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
+# Unicode's White_Space characters. str.strip() alone also takes four control characters.
+SPACE = (
+    "\t\n\v\f\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009"
+    "\u200a\u2028\u2029\u202f\u205f\u3000"
+)
 JSON_TYPE = re.compile(r'application/json\s*(;\s*charset=("utf-8"|utf-8)\s*)?', re.I)
 
 ERRORS = {
@@ -29,6 +39,11 @@ ERRORS = {
     "chat_not_found": (404, "This chat does not exist."),
     "chat_busy": (409, "Wait for this chat to finish."),
     "chat_full": (409, "This chat is full. Start a new chat."),
+    "project_too_long": (413, "The name, goal or metric is too long."),
+    "project_id_conflict": (409, "This project ID was already used for a different request."),
+    "project_not_found": (404, "This project does not exist."),
+    "name_taken": (409, "This name is already in use. Choose another."),
+    "repo_creation_failed": (500, "The project's repo could not be created. Try again."),
     "internal_error": (500, "The hub had a problem. Try again."),
 }
 
@@ -73,7 +88,7 @@ def unique(pairs: list[tuple]) -> dict:
     return out
 
 
-async def read_turn(request: web.Request) -> dict:
+async def read_json(request: web.Request, fields: set[str], too_long: str) -> dict:
     types = request.headers.getall("Content-Type", [])
     if len(types) != 1 or not JSON_TYPE.fullmatch(types[0].strip()):
         raise Rejected("unsupported_media_type")
@@ -81,17 +96,31 @@ async def read_turn(request: web.Request) -> dict:
     async for chunk in request.content.iter_chunked(65536):
         raw += chunk
         if len(raw) > MAX_BODY:
-            raise Rejected("prompt_too_long")
+            raise Rejected(too_long)
     try:
         body = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
-        if set(body) != {"turn_id", "chat_id", "prompt"}:
-            raise ValueError("wrong fields")
-        prompt = body["prompt"]
-        prompt.encode("utf-8")  # refuses unpaired surrogates
-    except (ValueError, TypeError, AttributeError, RecursionError):
+    except (ValueError, RecursionError):
         raise Rejected("invalid_request") from None
+    if not isinstance(body, dict) or set(body) != fields:
+        raise Rejected("invalid_request")
+    return body
+
+
+def is_text(value) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        value.encode("utf-8")  # refuses unpaired surrogates
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+async def read_turn(request: web.Request) -> dict:
+    body = await read_json(request, {"turn_id", "chat_id", "prompt"}, "prompt_too_long")
+    prompt = body["prompt"]
     if (
-        not isinstance(prompt, str)
+        not is_text(prompt)
         or not prompt.strip()
         or not is_id(body["turn_id"])
         or not (body["chat_id"] is None or is_id(body["chat_id"]))
@@ -102,6 +131,46 @@ async def read_turn(request: web.Request) -> dict:
     return body
 
 
+def read_margin(value) -> float:
+    if type(value) not in (int, float):
+        raise Rejected("invalid_request")
+    try:
+        margin = float(value)
+    except OverflowError:
+        raise Rejected("invalid_request") from None
+    if not math.isfinite(margin) or margin < 0:
+        raise Rejected("invalid_request")
+    return margin + 0.0  # turns -0.0 into 0.0
+
+
+async def read_project(request: web.Request) -> dict:
+    body = await read_json(request, {"project_id", "name", "goal", "score"}, "project_too_long")
+    score = body["score"]
+    if not isinstance(score, dict) or set(score) != {"metric", "direction", "margin"}:
+        raise Rejected("invalid_request")
+    texts = body["name"], body["goal"], score["metric"]
+    if not all(is_text(text) for text in texts):
+        raise Rejected("invalid_request")
+    name, goal, metric = (text.strip(SPACE) for text in texts)
+    if (
+        not is_id(body["project_id"])
+        or not NAME.fullmatch(name)
+        or not goal
+        or not metric
+        or score["direction"] not in ("higher", "lower")
+    ):
+        raise Rejected("invalid_request")
+    margin = read_margin(score["margin"])
+    if len(name) > MAX_NAME or len(goal) > MAX_GOAL or len(metric) > MAX_METRIC:
+        raise Rejected("project_too_long")
+    return {
+        "project_id": body["project_id"],
+        "name": name,
+        "goal": goal,
+        "score": {"metric": metric, "direction": score["direction"], "margin": margin},
+    }
+
+
 class Hub:
     def __init__(self, config: Config):
         self.config = config
@@ -109,6 +178,8 @@ class Hub:
         self.store = Store(config.data / "hub.db")
         self.runner = Runner(config, self.store)
         self.runner.recover()
+        self.projects = Projects(self.store, Repos(config.networks, config.git))
+        self.projects.recover()
 
     async def handle(self, request: web.Request) -> web.StreamResponse:
         try:
@@ -140,6 +211,22 @@ class Hub:
                 if not is_id(match[1]):
                     raise Rejected("invalid_request")
                 return reply(self.store.snapshot(match[1]))
+        if path == "/api/projects":
+            if reading:
+                return reply({"projects": self.store.projects()})
+            if request.method == "POST":
+                return reply(await self.projects.create(await read_project(request)), 201)
+        if (match := re.fullmatch(r"/api/projects/([^/]+)", path)) and reading:
+            if not is_id(match[1]):
+                raise Rejected("invalid_request")
+            return reply(self.store.active_project(match[1]))
+        if match := re.fullmatch(r"/api/projects/([^/]+)/archive", path):
+            if request.method == "POST":
+                await read_json(request, set(), "invalid_request")
+                if not is_id(match[1]):
+                    raise Rejected("invalid_request")
+                self.store.archive_project(match[1])
+                return reply({"archived": True})
         raise Rejected("not_found")
 
     def static(self, request: web.Request) -> web.StreamResponse:
@@ -161,6 +248,7 @@ class Hub:
         )
 
     async def close(self, _app=None):
+        await self.projects.stop()
         await self.runner.stop()
         self.store.close()
 

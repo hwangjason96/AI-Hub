@@ -34,6 +34,25 @@ CREATE TABLE IF NOT EXISTS sessions (
     rev TEXT NOT NULL,
     last_seq INTEGER NOT NULL,
     PRIMARY KEY (chat_id, model));
+-- A row, pending or archived too, reserves its name and color.
+CREATE TABLE IF NOT EXISTS projects (
+    project_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    color TEXT NOT NULL UNIQUE,
+    goal TEXT NOT NULL,
+    metric TEXT NOT NULL,
+    direction TEXT NOT NULL CHECK (direction IN ('higher', 'lower')),
+    margin REAL NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending', 'ready')),
+    archived INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS tasks (
+    task_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects,
+    type TEXT NOT NULL,
+    text TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL);
 """
 
 
@@ -199,3 +218,111 @@ class Store:
             " WHERE status = 'pending' AND model = ?",
             (message, model),
         )
+
+    # Projects
+
+    def _project(self, project_id: str, where: str = "1"):
+        return self.db.execute(
+            f"SELECT * FROM projects WHERE project_id = ? AND {where}", (project_id,)
+        ).fetchone()
+
+    def project_request(self, project_id: str) -> dict | None:
+        """The create request behind a project, in any state."""
+        row = self._project(project_id)
+        if not row:
+            return None
+        return {
+            "project_id": row["project_id"],
+            "name": row["name"],
+            "goal": row["goal"],
+            "score": {k: row[k] for k in ("metric", "direction", "margin")},
+        }
+
+    def is_pending(self, project_id: str) -> bool:
+        return self._project(project_id, "status = 'pending'") is not None
+
+    def pending_projects(self) -> list[tuple[str, str]]:
+        rows = self.db.execute("SELECT project_id, name FROM projects WHERE status = 'pending'")
+        return [tuple(r) for r in rows]
+
+    def name_reserved(self, name: str) -> bool:
+        found = self.db.execute("SELECT 1 FROM projects WHERE name = ?", (name,)).fetchone()
+        return found is not None
+
+    def colors(self) -> set[str]:
+        return {r[0] for r in self.db.execute("SELECT color FROM projects")}
+
+    def reserve_project(self, wanted: dict, color: str):
+        score = wanted["score"]
+        self.db.execute(
+            "INSERT INTO projects (project_id, name, color, goal, metric, direction, margin,"
+            " status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
+            (
+                wanted["project_id"], wanted["name"], color, wanted["goal"],
+                score["metric"], score["direction"], score["margin"], now(),
+            ),
+        )  # fmt: skip
+
+    def finish_project(self, project_id: str):
+        """Mark a pending project ready and give it its build task."""
+        with self.db:
+            self._begin()
+            changed = self.db.execute(
+                "UPDATE projects SET status = 'ready' WHERE project_id = ? AND status = 'pending'",
+                (project_id,),
+            ).rowcount
+            if changed:
+                self.db.execute(
+                    "INSERT INTO tasks SELECT ?, project_id, 'build', goal, 'not_started', ?"
+                    " FROM projects WHERE project_id = ?",
+                    (str(uuid.uuid4()), now(), project_id),
+                )
+
+    def forget_project(self, project_id: str):
+        self.db.execute(
+            "DELETE FROM projects WHERE project_id = ? AND status = 'pending'", (project_id,)
+        )
+
+    def created_project(self, project_id: str) -> dict | None:
+        """A ready project, archived or not."""
+        row = self._project(project_id, "status = 'ready'")
+        if not row:
+            return None
+        task = self.db.execute(
+            "SELECT type, text, status FROM tasks WHERE project_id = ? ORDER BY rowid DESC LIMIT 1",
+            (project_id,),
+        ).fetchone()
+        return {
+            **self._summary(row),
+            "goal": row["goal"],
+            "score": {k: row[k] for k in ("metric", "direction", "margin")},
+            "current_task": dict(task),
+        }
+
+    @staticmethod
+    def _summary(row) -> dict:
+        return {
+            "project_id": row["project_id"],
+            "name": row["name"],
+            "letter": row["name"][0].upper(),
+            "color": row["color"],
+        }
+
+    def projects(self) -> list[dict]:
+        rows = self.db.execute(
+            "SELECT * FROM projects WHERE status = 'ready' AND NOT archived ORDER BY name"
+        )
+        return [self._summary(r) for r in rows]
+
+    def active_project(self, project_id: str) -> dict:
+        if not self._project(project_id, "status = 'ready' AND NOT archived"):
+            raise Rejected("project_not_found")
+        return self.created_project(project_id)
+
+    def archive_project(self, project_id: str):
+        changed = self.db.execute(
+            "UPDATE projects SET archived = 1 WHERE project_id = ? AND status = 'ready'",
+            (project_id,),
+        ).rowcount
+        if not changed:
+            raise Rejected("project_not_found")
