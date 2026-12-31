@@ -247,7 +247,7 @@ class Workflow:
         writer = self._writer(doc)
         voting = writer and writer["crossing"]["status"] == "pending"
         crossing = None
-        if writer and not voting:  # its edit was allowed, but could not be applied
+        if writer and writer["status"] in OPEN and not voting:  # its edit was allowed, but could not be applied
             writer.update(status="failed", finished_at=at, error=error)
         else:
             last = doc["steps"][-1] if doc["steps"] else None
@@ -526,6 +526,7 @@ class Workflow:
                 doc["step"] = AFTER[layer]
                 self._save(doc)
                 return
+            await self._before_launch(doc)
             frozen = {"system": agents.SYSTEM[layer], "text": await self._instruction(doc)}
             work = doc["_work"] = {"layer": layer, "model": WRITERS[layer][0], "crossed": False}
             self.tasks.save(doc, now(), visible=False, instruction=json.dumps(frozen))

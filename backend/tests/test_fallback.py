@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from ai_hub import agents
 from ai_hub.agents import Stop
+from ai_hub.gitwork import RepoError
 from ai_hub.providers import Outcome
 
 from .base import new_id
@@ -354,6 +355,24 @@ class CrossingTest(Case):
         self.assertEqual((doc["head"], doc["diff"]), (doc["base"], ""))
         self.assertEqual(self.rev(f"task/{doc['task_id']}"), doc["base"])
 
+    async def test_a_failed_cleanup_leaves_the_cancelled_attempts_alone(self):
+        async def hang():
+            await asyncio.sleep(60)
+
+        def broken(*_):
+            raise RepoError
+
+        self.script |= {"compute": [BOTH], "vote": [hang]}
+        doc = await self.run_to("vote")
+        while not self.callers("vote"):
+            await asyncio.sleep(0.01)
+        with patch.object(self.flow.git, "drop_branch", broken):
+            await self.do(await self.task(doc["task_id"]), "cancel")
+            doc = await self.until(doc["task_id"], "failed")
+        self.assertEqual(self.tries(doc), [
+            ("compute", "claude", "cancelled", None), ("vote", "gpt", "cancelled", None),
+            ("vote", None, "failed", "repo_error")])  # fmt: skip
+
     async def test_voters_see_the_findings_of_a_fix(self):
         self.results = [FAILED | {"output": "TEST SAID SO"}]
         self.script |= {("claude", "compute"): [files(model__py="V = 1\n"), BOTH],
@@ -458,8 +477,36 @@ class SavedStepTest(Case):
         return await self.until(task_id, "awaiting_review")
 
     async def test_a_stage_3_task_goes_on(self):
+        await self.stage_3_task("Digits")
+        self.script = {("claude", "compute"): [REFUSED]}
+        await self.go_on(await self.until(self.old, "limit_reached"))
+        await self.until(self.old, "awaiting_review")
+        self.assertEqual(self.callers("compute"), ["claude", "claude", "gpt"])
+
+    async def test_a_stage_3_task_whose_repo_is_gone(self):
+        await self.stage_3_task("Digits")
+        (self.networks / "Digits").rename(self.networks / "away")
+        await self.go_on(await self.until(self.old, "limit_reached"))
+        doc = await self.until(self.old, "failed")
+        self.assertEqual(self.tries(doc), [
+            ("compute", "claude", "interrupted", None), ("compute", None, "failed", "repo_changed")])  # fmt: skip
+
+    async def go_on(self, doc):
+        async def free(model):
+            return False, None
+
+        self.hub.runner.usage = free
+        self.assertEqual((doc["call_limit"], doc["steps"][0]["vote"]), (11, None))
+        await self.do(doc, "wait")
+        saved = self.hub.store.tasks.load(doc["task_id"])
+        saved["_next_check"] = "2020-01-01T00:00:00Z"
+        self.hub.store.tasks.save(saved, "2026-01-01T00:00:00Z", visible=False)
+        self.flow.wake()
+
+    async def stage_3_task(self, name):
+        """A paused task as the Stage 3 hub would have saved it."""
         self.script["claude", "compute"] = [Outcome(code="limit_reached")]
-        doc = await self.run_to("limit_reached")
+        self.old = (await self.run_to("limit_reached", name=name))["task_id"]
         await self.shut()
         db = sqlite3.connect(self.hub.config.data / "hub.db")
         old = json.loads(db.execute("SELECT data FROM tasks").fetchone()[0])
@@ -473,21 +520,6 @@ class SavedStepTest(Case):
             db.execute("UPDATE tasks SET data = ?", (json.dumps(old),))
         db.close()
         await self.boot()
-        self.script = {("claude", "compute"): [REFUSED]}
-        seen = await self.task(doc["task_id"])
-        self.assertEqual((seen["call_limit"], seen["steps"][0]["vote"]), (11, None))
-        await self.do(seen, "wait")
-        doc = self.hub.store.tasks.load(doc["task_id"])
-        doc["_next_check"] = "2020-01-01T00:00:00Z"
-        self.hub.store.tasks.save(doc, "2026-01-01T00:00:00Z", visible=False)
-
-        async def free(model):
-            return False, None
-
-        self.hub.runner.usage = free
-        self.flow.wake()
-        doc = await self.until(doc["task_id"], "awaiting_review")
-        self.assertEqual(self.callers("compute"), ["claude", "claude", "gpt"])
 
 
 class RealRunnerTest(Case):
