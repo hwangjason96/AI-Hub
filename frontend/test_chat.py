@@ -86,6 +86,16 @@ class ChatTests(unittest.TestCase):
         turn["results"][model] = dict(status="answered", text=text) if text else dict(
             status="failed", code="timeout", message="Timed out", reset_at=None)
 
+    def test_enter_sends_and_shift_enter_inserts_newline(self):
+        self.input.fill("First")
+        self.input.press("Shift+Enter")
+        expect(self.input).to_have_value("First\n")
+        self.input.press_sequentially("Second")
+        self.input.press("Enter")
+        expect(self.find(".pending")).to_have_count(3)
+        self.assertEqual(len(self.posts), 1)
+        self.assertEqual(next(iter(self.chats.values()))["turns"][0]["prompt"], "First\nSecond")
+
     def test_chat(self):
         self.submit("  remember\ncedar  ")
         expect(self.find(".pending")).to_have_count(3)

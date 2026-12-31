@@ -216,7 +216,7 @@ input.oninput = () => {
   composer()
 }
 input.onkeydown = event => {
-  if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !event.isComposing) {
+  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
     event.preventDefault()
     $('form').requestSubmit()
   }
