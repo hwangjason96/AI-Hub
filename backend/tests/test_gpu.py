@@ -239,10 +239,10 @@ class WatchTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_ended_processes_are_waited_for(self):
         ended = 2**22 + 1  # never seen alive, as after a very short job
-        watch = await self.watching((self.line(), 0.2), (self.line(pids=[ended]), 0.4), (self.line(pids=[1]), 0))
+        watch = await self.watching((self.line(), 0.2), (self.line(pids=[ended]), 0.4), (self.line(5000 << 20, [1]), 0))
         await watch.free()
         await watch.left()
-        self.assertEqual((watch.latest["pids"], watch.reason), ([1], None))
+        self.assertEqual((watch.latest["pids"], watch.reason, watch.peak_mib), ([1], None, None))
 
     async def test_another_card_and_a_stuck_helper(self):
         watch = await self.watching((self.line(), 0.2), (self.line(card="GPU-2"), 0))

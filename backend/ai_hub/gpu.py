@@ -103,9 +103,11 @@ class Watch:
 
     def _take(self, reading: dict):
         """Every reading of a job counts, also one that comes just before it ends."""
+        if self.leaving:
+            return  # who comes now is no trouble for this job
         self.peak = max(self.peak or 0, reading["used"] - self.idle)
         foreign = self._foreign(reading)
-        if not self.leaving and not self.reason:
+        if not self.reason:
             self.reason = "gpu_busy" if foreign else "resource_limit" if self.peak > MEMORY else None
 
     @property
@@ -131,7 +133,7 @@ class Watch:
 
     async def left(self):
         """Wait until nothing of the job is on the card."""
-        self.leaving = True  # who comes now is no trouble for this job
+        self.leaving = True
         deadline = time.monotonic() + 20
         while (seconds := deadline - time.monotonic()) > 0:
             reading = await self.next(min(LATE, seconds))
