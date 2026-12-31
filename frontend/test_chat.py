@@ -34,7 +34,7 @@ class ChatTests(unittest.TestCase):
         self.page.goto(ORIGIN)
         self.find = self.page.locator
         expect(self.find("#listStatus")).to_have_text("No chats yet")
-        self.input = self.find("textarea")
+        self.input = self.find("#chat textarea")
 
     def tearDown(self):
         self.page.close()
@@ -43,9 +43,11 @@ class ChatTests(unittest.TestCase):
     def route(self, route):
         request = route.request
         path = request.url.removeprefix(ORIGIN)
-        if path in ("/", "/style.css", "/app.js", "/panels.js"):
+        if path in ("/", "/style.css", "/app.js", "/panels.js", "/barrack.js"):
             return route.fulfill(path=PUBLIC / (path[1:] or "index.html"),
                                  headers={"Referrer-Policy": "no-referrer"})
+        if path == "/api/projects":
+            return route.fulfill(json={"projects": []})
         if path == "/api/chats":
             return route.fulfill(json={"chats": [
                 {k: v for k, v in chat.items() if k != "turns"}
@@ -177,13 +179,49 @@ class ChatTests(unittest.TestCase):
                                       message=message, reset_at=None)
         expect(self.find("#gpt .failed")).to_have_text(message)
 
+    def expire_request(self, url, milliseconds):
+        # Capture the actual abort callback so the test needn't wait 12–15 s.
+        self.page.evaluate("""ms => {
+            const schedule = window.setTimeout
+            window.setTimeout = (callback, delay, ...args) => {
+                if (delay === ms) {
+                    window.expire = () => {
+                        window.setTimeout = schedule
+                        callback()
+                    }
+                }
+                return schedule(callback, delay, ...args)
+            }
+        }""", milliseconds)
+        held = []
+        self.page.route(url, lambda route: held.append(route), times=1)
+        with self.page.expect_request(url) as first:
+            self.submit(" exact\n draft ")
+        self.page.evaluate("window.expire()")
+        return first.value
+
+    def test_send_timeout_preserves_turn(self):
+        first = self.expire_request("**/api/turns", 15000)
+        expect(self.find("#retry")).to_be_visible()
+        with self.page.expect_request("**/api/turns") as retry:
+            self.find("#retry").click()
+        expect(self.find(".pending")).to_have_count(3)
+        self.assertEqual(first.post_data_buffer, retry.value.post_data_buffer)
+        self.assertEqual(first.post_data_json["turn_id"], retry.value.post_data_json["turn_id"])
+
+    def test_read_timeout_resumes_polling(self):
+        self.expire_request("**/api/chats/*", 12000)
+        expect(self.find("#chat")).to_contain_text("Connection lost. Reconnecting…")
+        expect(self.find(".pending")).to_have_count(3)
+        self.assertGreater(self.reads, 0)
+
     def test_retry(self):
         self.fail = "lost"
         self.submit(" exact\n draft ")
         expect(self.find("#retry")).to_be_visible()
         expect(self.input).to_have_value(" exact\n draft ")
         self.find("#training").click()
-        expect(self.find("#barrack")).to_contain_text("Coming later")
+        expect(self.find("#barrack")).to_contain_text("Training Barrack")
         self.find("#llm").click()
         self.fail = None
         self.find("#retry").click()

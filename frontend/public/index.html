@@ -47,7 +47,48 @@
       </form>
     </section>
   </main>
-  <main id="barrack" hidden><h1>Training Barrack</h1><p>Coming later · Stage 2</p></main>
+  <main id="barrack" hidden>
+    <header>
+      <nav aria-label="Projects" id="projects">
+        <button id="plus" aria-label="New project">+</button>
+        <div id="circles"></div>
+      </nav>
+      <button disabled>Automate</button>
+    </header>
+    <div id="projectListStatus" role="status"></div>
+    <div id="projectStatus" role="status"></div>
+    <section id="welcome">
+      <h1>Training Barrack</h1>
+      <p>Choose a project or press + to create one.</p>
+    </section>
+    <form id="create" hidden novalidate>
+      <h1>New project</h1>
+      <fieldset>
+        <label>Name<input name="name" autocomplete="off"></label>
+        <label>Goal<textarea name="goal" rows="4"></textarea></label>
+        <label>Metric<input name="metric"></label>
+        <label>Direction<select name="direction">
+          <option value="higher">Higher is better</option>
+          <option value="lower">Lower is better</option>
+        </select></label>
+        <label>Margin<input name="margin" type="number" min="0" step="any" value="0"></label>
+      </fieldset>
+      <div id="createStatus" role="status"></div>
+      <button id="submitProject">Create project</button>
+    </form>
+    <section id="project" hidden>
+      <header><h1 id="projectName"></h1><button id="archive">Archive</button></header>
+      <h2>Goal</h2>
+      <p id="goal"></p>
+      <h2>Score</h2>
+      <p id="score"></p>
+      <div id="tasks">
+        <section><h3>Current task</h3><p>Build · Not started</p></section>
+        <section><h3>Training results</h3></section>
+        <section><h3>Past runs</h3></section>
+      </div>
+    </section>
+  </main>
   <nav id="modules" aria-label="Modules">
     <button aria-pressed="true" id="llm">
       <svg viewBox="0 0 24 24"><path d="M6 3h12a3 3 0 0 1 3 3v10a3 3 0 0 1-3 3h-8l-6 3v-4a3 3 0 0 1-1-2V6a3 3 0 0 1 3-3ZM8 9h8m-8 4h5"/></svg>

@@ -67,13 +67,11 @@ a { color: #324fbd }
 form { margin-top: 16px }
 #composer { display: flex; align-items: flex-end; padding: 12px; gap: 10px; border-color: #cbd5ce }
 #composer:focus-within { border-color: var(--green); box-shadow: 0 0 0 2px #11604f20 }
-textarea { flex: 1; min-width: 0; resize: none; outline: none !important; border: 0; padding: 4px; font-size: 16px; background: transparent }
+#composer textarea { flex: 1; min-width: 0; resize: none; outline: none !important; border: 0; padding: 4px; font-size: 16px; background: transparent }
 #send { padding: 0 16px }
 form p { text-align: center; font-size: 12px; color: var(--muted); margin: 9px 0 12px }
 #modules { display: flex; justify-content: center; gap: 12px; border-top: 1px solid var(--line); padding: 9px 0 max(9px,env(safe-area-inset-bottom)); background: white }
 #modules button { height: 76px; width: 76px; flex-direction: column; font-size: 12px; line-height: 1.1; gap: 6px; border: 1px solid var(--line); border-radius: 15px }
-#barrack { display: grid; place-content: center; text-align: center; font-size: 18px }
-#barrack h1 { font-size: 28px }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%) }
 @media (max-width: 1000px) {
   aside { display: none }
@@ -99,4 +97,35 @@ form p { text-align: center; font-size: 12px; color: var(--muted); margin: 9px 0
 @media (max-height: 510px) {
   body { min-height: 470px }
   #modules button { width: 60px; height: 60px; font-size: 11px }
+}
+
+#barrack { overflow: auto; padding: 0 clamp(12px,2vw,36px) 24px; overflow-wrap: anywhere }
+#barrack header { justify-content: space-between }
+#barrack header > button { font-size: 14px; padding: 0 12px; border: 1px solid var(--line) }
+#projects, #circles { display: flex; gap: 10px }
+#projects { overflow-x: auto; padding: 5px }
+#projects button { flex: none; width: 44px; height: 44px; border-radius: 50%; color: white; font-size: 18px }
+#projects button:hover, #projects [aria-current=true] { box-shadow: 0 0 0 2px white, 0 0 0 4px var(--green) }
+#projects #plus { font-size: 25px; background: var(--green) }
+#barrack h1 { font-size: 22px; white-space: normal }
+#welcome { margin-top: 15vh; text-align: center }
+#welcome p, #projectListStatus { color: var(--muted) }
+#create, #tasks section { background: white; border: 1px solid var(--line); border-radius: 17px; padding: 20px }
+#create { max-width: 540px; margin: 16px auto }
+#create fieldset { min-width: 0; display: grid; gap: 12px; border: 0; margin: 16px 0; padding: 0 }
+#create label { font-weight: 550 }
+#create :is(input,textarea,select) {
+  display: block; width: 100%; font: inherit; font-size: 16px; font-weight: 400;
+  color: inherit; background: white; padding: 9px; border: 1px solid #cbd5ce; border-radius: 9px; resize: vertical;
+}
+#submitProject { background: var(--green); color: white; padding: 0 16px; margin-top: 10px }
+#createStatus, #projectStatus, #archive { color: #993e21 }
+#project h2 { margin: 14px 0 4px }
+#project p { white-space: pre-wrap; margin: 0 }
+#tasks { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 14px; margin-top: 24px }
+#tasks section { min-height: 140px }
+#tasks section:last-child { grid-column: 1 / -1 }
+#tasks h3 { margin: 0 0 12px; font-size: 17px }
+@media (max-width: 740px) {
+  #tasks { grid-template-columns: minmax(0,1fr) }
 }

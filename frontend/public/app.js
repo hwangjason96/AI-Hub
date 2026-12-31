@@ -1,7 +1,8 @@
+import { initBarrack } from './barrack.js'
 import { renderPanels } from './panels.js'
 
 const $ = selector => document.querySelector(selector)
-const input = $('textarea')
+const input = $('#chat textarea')
 const dialog = $('dialog')
 const phone = matchMedia('(max-width: 1000px)')
 const chats = new Map()
@@ -71,20 +72,27 @@ function select(chat) {
 async function api(path, signal, request) {
   const options = { signal, referrerPolicy: 'same-origin', mode: 'same-origin' }
   if (request) Object.assign(options, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(request),
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: typeof request === 'string' ? request : JSON.stringify(request),
   })
-  const response = await fetch('/api/' + path, options)
+  // AbortError and TimeoutError have numeric DOMException codes. Keep
+  // error.code reserved for definite API rejections.
+  const response = await fetch('/api/' + path, options).catch(cause => {
+    throw new Error('Request interrupted.', { cause })
+  })
   if (response.status === 403) {
     blocked = true
+    barrack.block()
     $('#access').hidden = false
     stopReads()
     composer()
     throw new Error('Forbidden')
   }
-  const data = await response.json()
+  const data = await response.json().catch(() => null)
+  if (!data && response.ok) throw new Error('Missing response')
   if (!response.ok) {
-    const error = new Error(data.error.message)
-    if (response.status < 500) error.code = data.error.code
+    const error = new Error(data?.error?.message || 'Request failed.')
+    if (response.status >= 400 && response.status < 500) error.code = data?.error?.code || 'request_failed'
     throw error
   }
   return data
@@ -218,10 +226,10 @@ input.oninput = () => {
 input.onkeydown = event => {
   if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
     event.preventDefault()
-    $('form').requestSubmit()
+    $('#chat form').requestSubmit()
   }
 }
-$('form').onsubmit = event => {
+$('#chat form').onsubmit = event => {
   event.preventDefault()
   if (!$('#send').disabled) {
     send(current, { turn_id: crypto.randomUUID(), chat_id: current.id, prompt: current.draft })
@@ -248,12 +256,14 @@ function resume() {
   refreshList()
   refreshChat()
 }
+const barrack = initBarrack(api)
 function switchModule(chat) {
   $('#chat').hidden = !chat
   $('#barrack').hidden = chat
   $('#llm').setAttribute('aria-pressed', chat)
   $('#training').setAttribute('aria-pressed', !chat)
   document.title = 'AI-Hub · ' + (chat ? 'LLM Chat' : 'Training Barrack')
+  if (!chat) barrack.refresh()
   resume()
 }
 $('#llm').onclick = () => switchModule(true)
