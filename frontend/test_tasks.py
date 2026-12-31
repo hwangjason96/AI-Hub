@@ -1,4 +1,4 @@
-"""Stage 3 browser checks. Run python -m unittest test_tasks."""
+"""Task browser checks. Run python -m unittest test_tasks."""
 import json
 from uuid import UUID, uuid4
 
@@ -482,3 +482,114 @@ class TaskTests(BarrackPage):
         expect(self.input).to_have_value("")
         expect(self.input).to_be_editable()
         expect(self.status).to_contain_text("Merged")
+
+    def test_failed_writers_and_handoffs(self):
+        def failed(who, why, layer="visual", number=1):
+            return dict(step=layer, round=number, model=who, status="failed",
+                        error=dict(model=who, message=why, code="refused"))
+
+        steps = [
+            failed("gpt", "Earlier round", number=0),
+            dict(step="visual", round=0, model="claude", status="completed"),
+            failed("claude", "Other layer", layer="compute"),
+            dict(step="compute", round=1, model="gpt", status="completed"),
+            dict(step="visual", round=1, model="gpt", status="interrupted"),
+            failed("gpt", "<b>Cannot edit</b>"),
+            dict(step="visual", round=1, model="claude", status="interrupted"),
+            failed("claude", "Missing context"),
+            failed("gemini", "Declined"),
+        ]
+        self.show("failed", [], step="visual", round=1, steps=steps, calls=14, call_limit=15,
+                  error=dict(code="all_writers_failed", message="All three failed.", model=None))
+        expect(self.find("#taskInfo")).to_contain_text("14 of 15 calls")
+        self.assertEqual(self.find("#taskError").text_content(),
+                         "All three failed.\nGPT · <b>Cannot edit</b>\nClaude · Missing context\nGemini · Declined")
+        self.find("summary").filter(has_text="Steps").click()
+        lines = self.find('pre[aria-label="Steps"]').text_content().splitlines()
+        self.assertEqual([line for line in lines if line.startswith("Handoff")], [
+            "Handoff · GPT to Claude", "Handoff · Claude to GPT",
+            "Handoff · GPT to Claude", "Handoff · Claude to Gemini"])
+        self.assertEqual(lines[-6:], [
+            "Fix round 1 · Visual · GPT · Failed · <b>Cannot edit</b>",
+            "Handoff · GPT to Claude",
+            "Fix round 1 · Visual · Claude · Interrupted",
+            "Fix round 1 · Visual · Claude · Failed · Missing context",
+            "Handoff · Claude to Gemini",
+            "Fix round 1 · Visual · Gemini · Failed · Declined"])
+
+    def test_crossings_and_live_votes(self):
+        self.page.set_viewport_size({"width": 320, "height": 700})
+        reason = "<img src=x>" + "a" * 989
+        steps = [
+            dict(step="compute", round=0, model="claude", status="failed",
+                 crossing=dict(status="denied", reason=reason, paths=["frontend/a.js", "frontend/b.js"]),
+                 error=dict(model="claude", message="Permission denied")),
+            dict(step="vote", round=0, model="gpt", proposal=0, status="completed",
+                 vote=dict(vote="no", reason="<i>Too broad</i>")),
+            dict(step="compute", round=0, model="gpt", status="completed"),
+            dict(step="visual", round=0, model="gpt", status="waiting",
+                 crossing=dict(status="pending", reason="Update metric", paths=["metrics.py"])),
+            dict(step="vote", round=0, model="claude", proposal=3, status="interrupted"),
+            dict(step="vote", round=0, model="claude", proposal=3, status="running"),
+        ]
+        self.show("running", ["cancel"], step="vote", steps=steps, calls=8, call_limit=14)
+        expect(self.status).to_contain_text("Vote")
+        self.find("summary").filter(has_text="Steps").press("Enter")
+        body = self.find('pre[aria-label="Steps"]')
+        expect(body).to_be_visible()
+        history = body.text_content()
+        self.assertIn("Crossing · Claude · Denied\n" + reason +
+                      "\nOutside paths\n  frontend/a.js\n  frontend/b.js\n"
+                      "Vote · GPT · No · <i>Too broad</i>\nGemini · Not asked\nHandoff · Claude to GPT", history)
+        self.assertIn("Crossing · GPT · Pending\nUpdate metric\nOutside paths\n  metrics.py\n"
+                      "Vote · Claude · Interrupted\nVote · Claude · Running\nGemini · Not yet asked", history)
+        expect(self.find("#artifacts img, #artifacts i")).to_have_count(0)
+        self.assertTrue(self.find("#barrack").evaluate("el => el.scrollWidth <= el.clientWidth"))
+        body.evaluate("el => el.scrollTop = 80")
+        steps[-1].update(status="completed", vote=dict(vote="yes", reason="Matches the plan"))
+        steps.append(dict(step="vote", round=0, model="gemini", proposal=3, status="failed",
+                          error=dict(model="gemini", message="<b>Invalid reply</b>")))
+        steps[3]["crossing"]["status"] = "denied"
+        steps[3].update(status="failed", error=dict(model="gpt", message="Denied"))
+        self.task.update(version=2, step="visual", calls=9, call_limit=16)
+        expect(self.find("#taskInfo")).to_contain_text("9 of 16 calls")
+        expect(body).to_be_visible()
+        self.assertEqual(body.evaluate("el => el.scrollTop"), 80)
+        second = body.text_content().split("Crossing · GPT · Denied")[1]
+        self.assertIn("Vote · Claude · Yes · Matches the plan\nVote · Gemini · Failed · <b>Invalid reply</b>", second)
+        self.assertNotIn("Not asked", second)
+
+    def test_audit_uses_completed_record_for_report_head(self):
+        steps = [
+            dict(step="audit", model="gemini", status="completed", round=0, head="a"),
+            dict(step="compute", model="gemini", status="completed", round=1, head="b"),
+            dict(step="audit", model="claude", status="completed", round=1, head="b"),
+        ]
+        self.show("awaiting_review", ["merge"], steps=steps, step="review", round=1,
+                  audit=dict(head="b", verdict="pass", findings=[]))
+        caption = self.find("summary").filter(has_text="Audit")
+        expect(caption).to_contain_text("Audited by Claude · Gemini wrote part of this change")
+        self.show("awaiting_review", ["merge"], task_id=str(uuid4()), steps=steps,
+                  step="review", audit=dict(head="a", verdict="pass", findings=[]))
+        expect(caption).to_contain_text("Audited by Gemini")
+        expect(caption).not_to_contain_text("Gemini wrote")
+
+    def test_approved_and_cancelled_crossings(self):
+        self.show("cancelled", [], step="vote", steps=[
+            dict(step="compute", round=0, model="claude", status="completed",
+                 crossing=dict(status="approved", reason="Sync chart", paths=["frontend/chart.js"])),
+            dict(step="vote", round=0, model="gpt", proposal=0, status="completed",
+                 vote=dict(vote="yes", reason="Correct field")),
+            dict(step="vote", round=0, model="gemini", proposal=0, status="completed",
+                 vote=dict(vote="yes", reason="Required")),
+            dict(step="visual", round=0, model="gpt", status="cancelled",
+                 crossing=dict(status="cancelled", reason="Sync data", paths=["data.py"])),
+            dict(step="vote", round=0, model="claude", proposal=3, status="cancelled"),
+        ])
+        self.find("summary").filter(has_text="Steps").click()
+        history = self.find('pre[aria-label="Steps"]').text_content()
+        first, second = history.split("Crossing · GPT · Cancelled")
+        self.assertIn("Crossing · Claude · Approved", first)
+        self.assertIn("Vote · GPT · Yes · Correct field\nVote · Gemini · Yes · Required", first)
+        self.assertNotIn("Not asked", first)
+        self.assertIn("Vote · Claude · Cancelled\nGemini · Not asked", second)

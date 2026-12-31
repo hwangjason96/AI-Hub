@@ -19,10 +19,64 @@ function write(selector, text) {
   if (node.textContent !== text) node.textContent = text
 }
 
-function problem(error) {
+function problem(error, caller) {
   if (!error) return ''
-  return (error.model ? model[error.model] + ' · ' : '') + error.message +
+  return (error.model && error.model !== caller ? model[error.model] + ' · ' : '') + error.message +
     (error.reset_at ? '\nResets ' + new Date(error.reset_at).toLocaleString() : '')
+}
+
+function taskError(task) {
+  const summary = problem(task.error)
+  if (task.error?.code !== 'all_writers_failed') return summary
+  const failures = task.steps.filter(s => s.round === task.round && s.step === task.step &&
+    s.status === 'failed' && s.model)
+  return [summary, ...failures.map(s => model[s.model] + ' · ' + s.error.message)].join('\n')
+}
+
+function crossingLines(steps, index) {
+  const { crossing, model: writer } = steps[index]
+  const votes = steps.filter(s => s.step === 'vote' && s.proposal === index)
+  const lines = [
+    'Crossing · ' + model[writer] + ' · ' + label(crossing.status),
+    crossing.reason, 'Outside paths', ...crossing.paths.map(path => '  ' + path),
+  ]
+  for (const s of votes) {
+    lines.push(['Vote', model[s.model] ?? 'Hub', s.vote ? label(s.vote.vote) : label(s.status),
+      s.vote?.reason ?? problem(s.error, s.model)].filter(Boolean).join(' · '))
+  }
+  for (const voter of ['claude', 'gpt', 'gemini']) {
+    if (voter !== writer && !votes.some(s => s.model === voter))
+      lines.push(model[voter] + (crossing.status === 'pending' ? ' · Not yet asked' : ' · Not asked'))
+  }
+  return lines
+}
+
+function stepHistory(steps) {
+  const previous = new Map()
+  const lines = []
+  for (const [index, s] of steps.entries()) {
+    // Vote attempts appear with their proposal, including retries and hub errors.
+    if (s.step === 'vote' && steps[s.proposal]?.crossing) continue
+    if (s.model && (s.step === 'compute' || s.step === 'visual')) {
+      const key = s.round + '/' + s.step
+      const last = previous.get(key)
+      if (last?.status === 'failed' && last.model !== s.model)
+        lines.push('Handoff · ' + model[last.model] + ' to ' + model[s.model])
+      previous.set(key, s)
+    }
+    lines.push([round(s.round), label(s.step), model[s.model], label(s.status),
+      problem(s.error, s.model)].filter(Boolean).join(' · '))
+    if (s.crossing) lines.push(...crossingLines(steps, index))
+  }
+  return lines.join('\n')
+}
+
+function auditCaption(report, steps) {
+  const reviewer = steps.findLast(s => s.step === 'audit' && s.status === 'completed' &&
+    s.head === report.head)?.model
+  return ['Audit', label(report.verdict), 'Findings: ' + report.findings.length,
+    reviewer && 'Audited by ' + model[reviewer],
+    reviewer === 'claude' && 'Gemini wrote part of this change'].filter(Boolean).join(' · ')
 }
 
 // Keep each disclosure and its scroll container alive across revisions.
@@ -66,15 +120,13 @@ function review() {
     write('#currentTask', [label(task.type), label(task.status), task.step && label(task.step),
       task.round && round(task.round)].filter(Boolean).join(' · '))
     write('#taskInfo', [
-      task.calls + ' of 11 calls',
+      task.calls + ' of ' + (task.call_limit ?? 11) + ' calls',
       waiting_on && 'Waiting on ' + waiting_on.name + ' · ' + label(waiting_on.status),
       task.tag && 'Tag: ' + task.tag,
     ].filter(Boolean).join('\n'))
-    write('#taskError', problem(task.error))
+    write('#taskError', taskError(task))
     request(task.text)
-    progress(steps.length ? steps.map(s => [
-      round(s.round), label(s.step), model[s.model], label(s.status), problem(s.error),
-    ].filter(Boolean).join(' · ')).join('\n') : null, 'Steps (' + steps.length + ')')
+    progress(steps.length ? stepHistory(steps) : null, 'Steps (' + steps.length + ')')
     proposal(plan && [
       'Summary\n' + plan.summary, 'API\n' + (plan.api ?? 'Unchanged'),
       'Compute\n' + (plan.compute ?? 'Unchanged'), 'Visual\n' + (plan.visual ?? 'Unchanged'),
@@ -90,7 +142,7 @@ function review() {
       [label(f.severity), label(f.layer), f.path].filter(Boolean).join(' · '),
       f.message, f.fix && 'Suggested fix: ' + f.fix,
     ].filter(Boolean).join('\n')).join('\n\n') || 'No findings'),
-    report && 'Audit · ' + label(report.verdict) + ' · Findings: ' + report.findings.length)
+    report && auditCaption(report, steps))
   }
 }
 
