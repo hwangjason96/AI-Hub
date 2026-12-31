@@ -1,3 +1,4 @@
+import { initAutomate } from './automate.js'
 import { initRuns } from './runs.js'
 import { initTasks } from './tasks.js'
 
@@ -26,7 +27,13 @@ function draft() {
 
 export function initBarrack(api) {
   const runs = initRuns(api)
-  const tasks = initTasks(api, runs.resume)
+  const tasks = initTasks(api, runs.resume, (task, busy) => automate.taskChanged(task, busy))
+  const automate = initAutomate(api, open, tasks, runs, message => {
+    reservation = message
+    $('#archiveLock').textContent = message ? message + ' Archive is unavailable.' : ''
+    controls()
+  })
+  let reservation = ''
   let blocked = false
   let selected = null
   let selection = 0
@@ -40,7 +47,7 @@ export function initBarrack(api) {
     submit.disabled = blocked || creating
     submit.textContent = creating ? 'Creating…' : request ? 'Retry' : 'Create project'
     form.querySelector('fieldset').disabled = !blocked && !!request
-    archive.disabled = blocked || archiving.has(selected)
+    archive.disabled = blocked || !!reservation || archiving.has(selected)
     for (const button of $('#projects').querySelectorAll('button')) {
       button.setAttribute('aria-current', button.dataset.id === selected)
     }
@@ -48,6 +55,7 @@ export function initBarrack(api) {
 
   function block() {
     blocked = true
+    automate.block()
     tasks.block()
     runs.block()
     $('#projectStatus').textContent = ''
@@ -59,6 +67,7 @@ export function initBarrack(api) {
   function select(id) {
     tasks.close()
     runs.close()
+    automate.close()
     selected = id
     selection++
     $('#projectStatus').textContent = ''
@@ -77,6 +86,7 @@ export function initBarrack(api) {
     }
     runs.open(project.project_id)
     tasks.open(project.project_id, current_task)
+    automate.open(project.project_id)
     $('#projectName').textContent = name
     $('#goal').textContent = goal
     $('#score').textContent = score.metric + ' · ' + score.direction + ' is better · Margin ' + score.margin
@@ -193,5 +203,5 @@ export function initBarrack(api) {
       controls()
     }
   }
-  return { refresh, block, resume() { tasks.resume(); runs.resume() } }
+  return { refresh, block, resume() { tasks.resume(); runs.resume(); automate.resume() } }
 }

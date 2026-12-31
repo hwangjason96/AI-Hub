@@ -11,7 +11,7 @@ export function state(run) {
   return run.final ? 'Final · ' + label(run.final.status) : label(run.status)
 }
 
-function compact(value) {
+export function compact(value) {
   if (value == null) return '—'
   const [digits, power] = value.toExponential(3).split('e')
   if (+power < -4 || +power >= 6) return Number(digits) + 'e' + power

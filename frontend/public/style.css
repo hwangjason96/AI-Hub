@@ -189,3 +189,41 @@ form p { text-align: center; font-size: 12px; color: var(--muted); margin: 9px 0
 @media (max-width: 740px) {
   #runList button { grid-template-columns: minmax(0,1fr); gap: 2px }
 }
+
+#automate { flex: none; white-space: nowrap }
+#automation {
+  background: white; border: 1px solid var(--line); border-radius: 17px;
+  padding: 12px 18px; font-variant-numeric: tabular-nums;
+}
+#autoState, #countdown { display: inline; color: var(--green); font-weight: 600; white-space: pre-line }
+#automation button {
+  display: inline-flex; padding: 0 12px; margin: 4px 6px 4px 0;
+  color: var(--green); border: 1px solid var(--line);
+}
+#automation summary { cursor: pointer; padding: 11px 0; font-weight: 550 }
+#automation details { border-top: 1px solid var(--line) }
+#autoData, #offers:not(:empty) { margin-top: 10px }
+#automation details details { margin-left: 12px }
+#accounts div, #project #automation details p { white-space: pre-wrap; margin-bottom: 10px }
+#archiveLock, #runLock, #automation details details, #accounts div { font-size: 14px; color: var(--muted) }
+#autoRead, #autoNotice { color: #993e21 }
+@media (max-width: 740px) {
+  #automation { padding: 10px 12px }
+}
+@media (prefers-color-scheme: dark) {
+  #barrack {
+    color-scheme: dark; background: #131d1a; color: #edf4f1;
+    --muted: #b5c7c0; --line: #41534e; --green: #88debf;
+  }
+  #barrack :is(#create,#past,#tasks section,#automation,#runBar,#pastHeading,.composer,input,select) {
+    background: #1c2925;
+  }
+  #barrack :is(#tasks pre,#values th,#create textarea,button:enabled:hover) { background: #30423b }
+  #barrack :is(#archive,#projectStatus,#createStatus,#stopRun,#decisionStatus,.danger,.failed,#autoRead,#autoNotice) {
+    color: #ffb793;
+  }
+  #barrack :is(#plus,#submitProject,.send,[aria-pressed=true],#decisions button:not(.danger)) {
+    color: #102c22; background: var(--green);
+  }
+  #barrack #runList [aria-current=true] { background: #304e43; color: #edf4f1 }
+}

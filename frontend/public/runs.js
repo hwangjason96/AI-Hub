@@ -10,12 +10,13 @@ export function initRuns(api) {
   const projects = new Map()
   let current, active, selected, displayed, next, ready, loading
   let timer, read, page, blocked = false
+  let reservation = ''
   const rows = new Map()
 
   function controls() {
     if (!current) return
     const { pending, stopping, sending, message } = current
-    const locked = blocked || loading || sending || !!pending || !!stopping
+    const locked = blocked || !!reservation || loading || sending || !!pending || !!stopping
     $('#train').disabled = locked || !ready || !!active
     write('#activeRun', active ? state(active) + ' · ' + active.head.slice(0, 8) : '')
     $('#stopRun').hidden = !active?.actions.includes('stop')
@@ -116,7 +117,7 @@ export function initRuns(api) {
   }
 
   // A new selection, receipt or visibility change supersedes the entire read cycle.
-  async function refresh(listing = true, delay = 2000) {
+  async function refresh(listing = true, delay = 2000, follow = null) {
     stopReads()
     if (!visible()) return
     const controller = read = new AbortController()
@@ -132,6 +133,8 @@ export function initRuns(api) {
         ready = list.ready
         history(list)
         write('#availability', list.reason?.message ?? '')
+        // A cycle reserves its ID before training has created the run.
+        if (follow && (active?.run_id === follow || rows.has(follow))) select(follow)
         if (!selected) select(active?.run_id ?? list.runs[0]?.run_id ?? null)
         controls()
       }
@@ -261,7 +264,14 @@ export function initRuns(api) {
   document.addEventListener('visibilitychange', resume)
   window.addEventListener('pageshow', event => { if (event.persisted) resume() })
   return {
-    resume,
+    resume, view,
+    has(id) { return current.versions.has(id) },
+    reserve(message) {
+      reservation = message
+      write('#runLock', message ? message + ' Train and Final are unavailable.' : '')
+      controls()
+    },
+    follow(id) { refresh(true, 2000, id) },
     open(id) {
       current = projects.get(id) ?? { id, versions: new Map(), message: '' }
       projects.set(id, current)

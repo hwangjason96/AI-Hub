@@ -53,7 +53,7 @@
         <button id="plus" aria-label="New project">+</button>
         <div id="circles"></div>
       </nav>
-      <button disabled>Automate</button>
+      <button id="automate" disabled aria-pressed="false" aria-describedby="autoState">Automate</button>
     </header>
     <div id="projectListStatus" role="status"></div>
     <div id="projectStatus" role="status"></div>
@@ -80,7 +80,27 @@
       </div>
     </form>
     <section id="project" hidden>
-      <header><h1 id="projectName"></h1><button id="archive">Archive</button></header>
+      <header><h1 id="projectName"></h1><button id="archive" aria-describedby="archiveLock">Archive</button></header>
+      <p id="archiveLock"></p>
+      <section id="automation" aria-label="Automate">
+        <div role="status" id="autoState"></div><span id="countdown"></span>
+        <button id="openOwner" hidden>Open project</button>
+        <button id="resumeAuto" hidden>Resume</button>
+        <p id="autoNotice" role="status"></p>
+        <p id="autoRead" role="status"></p>
+        <button id="retryAuto" hidden>Retry</button>
+        <div id="offers"></div>
+        <div id="autoData" hidden>
+          <details id="accounts"><summary></summary><div></div></details>
+          <details id="cycles"><summary>Cycles</summary>
+            <div id="cycleList"></div>
+            <p id="cycleNotice" role="status"></p>
+            <button id="olderCycles" hidden>Older cycles</button>
+          </details>
+          <details id="versions"><summary>Versions</summary><p></p><div></div></details>
+          <details id="reports"><summary aria-live="polite">Reports</summary><div></div></details>
+        </div>
+      </section>
       <h2>Goal</h2>
       <p id="goal" tabindex="0"></p>
       <h2>Score</h2>
@@ -100,10 +120,11 @@
         <section id="results">
           <h2 tabindex="-1">Training results</h2>
           <div id="runBar">
-            <button id="train" class="send" disabled>Train</button>
+            <button id="train" aria-describedby="runLock availability" class="send" disabled>Train</button>
             <span id="activeRun" role="status"></span>
             <button id="stopRun" hidden>Stop</button>
           </div>
+          <p id="runLock"></p>
           <p id="availability" class="run-status" role="status"></p>
           <p id="runNotice" role="status"></p>
           <button id="retryRun" hidden>Retry</button>
@@ -113,7 +134,7 @@
             <p id="runError" class="failed" role="status"></p>
             <p id="metric"></p>
             <p id="scores"></p>
-            <button id="scoreFinal" hidden>Score final month</button>
+            <button id="scoreFinal" aria-describedby="runLock" hidden>Score final month</button>
             <svg id="loss" viewBox="0 -20 400 210" role="img" aria-label="Loss by step" aria-describedby="lossSummary">
               <path d="M102 18V148H388"/>
               <text x="0" y="-5">Loss</text>

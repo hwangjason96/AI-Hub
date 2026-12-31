@@ -51,7 +51,7 @@ function crossingLines(steps, index) {
   return lines
 }
 
-function stepHistory(steps) {
+export function stepHistory(steps) {
   const previous = new Map()
   const lines = []
   for (const [index, s] of steps.entries()) {
@@ -117,10 +117,10 @@ function review() {
   const audit = section('Audit')
   return task => {
     const { plan, waiting_on, steps, tests: run, audit: report } = task
-    write('#currentTask', [label(task.type), label(task.status), task.step && label(task.step),
+    write('#currentTask', [label(task.type), label(task.status), task.step === 'minor' ? 'Trying Gemini’s small fix' : task.step && label(task.step),
       task.round && round(task.round)].filter(Boolean).join(' · '))
     write('#taskInfo', [
-      task.calls + ' of ' + (task.call_limit ?? 11) + ' calls',
+      task.type !== 'return' && task.calls + ' of ' + (task.call_limit ?? 11) + ' calls',
       waiting_on && 'Waiting on ' + waiting_on.name + ' · ' + label(waiting_on.status),
       task.tag && 'Tag: ' + task.tag,
     ].filter(Boolean).join('\n'))
@@ -146,16 +146,17 @@ function review() {
   }
 }
 
-export function initTasks(api, merged) {
+export function initTasks(api, merged, changed) {
   const projects = new Map()
   let current, blocked = false
+  let reservation = ''
   let timer, controller, render, displayed
 
   function controls() {
     if (!current) return
     const { task, draft, pending, sending, message, modifying, refreshing } = current
     const locked = blocked || sending || !!pending || refreshing
-    const busy = !task || !terminal.has(task.status)
+    const busy = !!reservation || !task || !terminal.has(task.status)
     const long = [...draft].length > 16000
     if (input.value !== draft) input.value = draft
     input.disabled = !blocked && (busy || (refreshing && modifying))
@@ -166,8 +167,10 @@ export function initTasks(api, merged) {
     $('#editModify').hidden = $('#retryModify').hidden = blocked || sending || !pending || !modifying
     const status = blocked ? '' : sending ? 'Sending…' : refreshing ? 'Refreshing task…' : message
     write('#decisionStatus', modifying ? '' : status)
-    write('#modifyStatus', [modifying && status, busy ? 'Finish the current task before modifying this project.'
-      : long ? 'Shorten the request to 16,000 characters.' : ''].filter(Boolean).join(' '))
+    const reason = reservation ? reservation + ' Modify is unavailable.' :
+      busy ? 'Finish the current task before modifying this project.' :
+      long ? 'Shorten the request to 16,000 characters.' : ''
+    write('#modifyStatus', [modifying && status, reason].filter(Boolean).join(' '))
   }
 
   function display(task) {
@@ -187,6 +190,7 @@ export function initTasks(api, merged) {
       }))
     }
     displayed = task
+    changed(task, !terminal.has(task.status))
     controls()
   }
 
@@ -375,6 +379,19 @@ export function initTasks(api, merged) {
   window.addEventListener('pageshow', event => { if (event.persisted) resume() })
   return {
     open, resume,
+    reserve(message) { reservation = message; controls() },
+    follow(id, receipt) {
+      if (!current || current.task.task_id === id || current.floor?.task_id === id) return
+      if (receipt) {
+        current.floor = receipt
+        current.idToRead = id
+        current.refreshing = true
+      } else {
+        current.reloadProject = true
+      }
+      controls()
+      poll()
+    },
     close() { stop(); current = null },
     block() { blocked = true; stop(); write('#pollStatus', ''); controls() },
   }

@@ -43,7 +43,7 @@ class ChatTests(unittest.TestCase):
     def route(self, route):
         request = route.request
         path = request.url.removeprefix(ORIGIN)
-        if path in ("/", "/style.css", "/app.js", "/panels.js", "/tasks.js", "/runs.js", "/results.js", "/barrack.js"):
+        if path in ("/", "/style.css", "/app.js", "/panels.js", "/tasks.js", "/runs.js", "/results.js", "/barrack.js", "/automate.js", "/cycles.js"):
             return route.fulfill(path=PUBLIC / (path[1:] or "index.html"),
                                  headers={"Referrer-Policy": "no-referrer"})
         if path == "/api/projects":
