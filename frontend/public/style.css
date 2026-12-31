@@ -1,0 +1,102 @@
+:root {
+  font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif;
+  color: #202e2b;
+  background: #f6f7f4;
+  --green: #11604f;
+  --line: #dde3de;
+  --muted: #5b6a65;
+}
+* { box-sizing: border-box }
+[hidden] { display: none !important }
+body { margin: 0; height: 100dvh; display: flex; flex-direction: column }
+button, textarea { font: inherit; color: inherit }
+button {
+  border: 0; background: transparent; cursor: pointer; border-radius: 10px;
+  display: flex; align-items: center; justify-content: center; gap: 8px;
+  min-height: 44px; font-weight: 550;
+}
+button:hover { background: #e1e9e3 }
+button:disabled { cursor: default; opacity: .55 }
+:focus-visible { outline: 3px solid #367bca; outline-offset: -3px }
+svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round }
+main { flex: 1; min-height: 0 }
+#chat { display: grid; grid-template-columns: clamp(205px,19vw,285px) minmax(0,1fr) }
+aside, dialog { background: #edf1ec; border: 0; border-right: 1px solid var(--line); min-height: 0 }
+dialog { margin: 0; padding: 0; height: 100%; max-height: none; width: 300px; color: inherit }
+dialog::backdrop { background: #112f2855 }
+#sidebar { height: 100%; padding: 0 16px 18px; display: flex; flex-direction: column }
+header { display: flex; gap: 10px; align-items: center; min-height: 76px; font-size: 21px; font-weight: 650; letter-spacing: -.6px }
+.brand { color: var(--green); width: 30px; height: 30px; stroke-width: 2.6 }
+#menu, #close { display: none; width: 44px }
+#close { margin-left: auto; font-size: 26px }
+#new, #send, [aria-pressed=true] { background: var(--green); color: white }
+:is(#new, #send, [aria-pressed=true]):enabled:hover { background: #094a3d }
+#new span { font: 22px sans-serif }
+h2, .you { color: var(--muted); text-transform: uppercase; font-size: 11px; font-weight: 650; letter-spacing: 1.3px }
+h2 { margin: 30px 10px 10px }
+#listStatus { font-size: 14px; margin: 0 10px; color: var(--muted) }
+#sidebar nav { overflow: auto }
+#drafts { flex-shrink: 0; max-height: 30% }
+#sidebar nav button, #title { display: block; text-align: left; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: 450 }
+#sidebar nav button { padding: 8px 10px; width: 100%; font-size: 14px }
+[aria-current=true] { background: #d8e7df; color: #104f42 }
+#workspace { display: flex; flex-direction: column; min-height: 0; padding: 0 clamp(14px,2vw,36px) }
+h1 { font-size: inherit; margin: 0; white-space: nowrap }
+#title { border-left: 1px solid #c6cfc9; padding-left: 14px; margin-left: 4px; font-size: 14px; letter-spacing: 0; color: var(--muted) }
+#panels { flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 14px }
+article, #composer { border-radius: 17px; background: white; border: 1px solid var(--line); box-shadow: 0 2px 4px #14352b06 }
+article { min-height: 0; display: flex; flex-direction: column; --accent: #b95128 }
+#gpt { --accent: #10826c }
+#gemini { --accent: #5062c6 }
+article header { min-height: 60px; padding: 10px 16px; border-bottom: 1px solid #eef1ef; gap: 9px; flex-wrap: wrap; font-size: 17px; letter-spacing: -.3px }
+.mark { color: var(--accent); width: 25px; height: 25px }
+small { font-size: 11px; letter-spacing: 0; color: #4654a5; background: #eef1ff; padding: 3px 7px; border-radius: 8px; font-weight: 550 }
+.history { overflow: auto; padding: 18px; flex: 1; overflow-wrap: anywhere; white-space: pre-wrap; line-height: 1.65 }
+.history:empty { display: none }
+.idle { flex: 1; display: grid; place-content: center; justify-items: center; gap: 16px; font-size: 14px; color: var(--muted); overflow: hidden }
+.idle svg { color: var(--accent); stroke-width: .7; width: 104px; height: 104px; opacity: .64 }
+.you { display: block; margin-bottom: 5px }
+.prompt { padding: 12px 14px; background: #f2f5f1; border-radius: 12px; margin-bottom: 16px }
+.prompt:not(:first-child) { margin-top: 28px }
+.failed, #access, #notice { color: #993e21 }
+.pending { color: var(--muted) }
+a { color: #324fbd }
+#notice, #access { font-size: 14px; text-align: center }
+#notice button { display: inline-flex; color: var(--green); text-decoration: underline }
+#access { background: #fff0dc; padding: 8px }
+form { margin-top: 16px }
+#composer { display: flex; align-items: flex-end; padding: 12px; gap: 10px; border-color: #cbd5ce }
+#composer:focus-within { border-color: var(--green); box-shadow: 0 0 0 2px #11604f20 }
+textarea { flex: 1; min-width: 0; resize: none; outline: none !important; border: 0; padding: 4px; font-size: 16px; background: transparent }
+#send { padding: 0 16px }
+form p { text-align: center; font-size: 12px; color: var(--muted); margin: 9px 0 12px }
+#modules { display: flex; justify-content: center; gap: 12px; border-top: 1px solid var(--line); padding: 9px 0 max(9px,env(safe-area-inset-bottom)); background: white }
+#modules button { height: 76px; width: 76px; flex-direction: column; font-size: 12px; line-height: 1.1; gap: 6px; border: 1px solid var(--line); border-radius: 15px }
+#barrack { display: grid; place-content: center; text-align: center; font-size: 18px }
+#barrack h1 { font-size: 28px }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%) }
+@media (max-width: 1000px) {
+  aside { display: none }
+  #menu, #close { display: flex }
+  #chat { grid-template-columns: minmax(0,1fr) }
+}
+@media (max-width: 740px) {
+  #workspace { padding: 0 10px }
+  header { min-height: 54px; font-size: 18px }
+  #panels { display: flex; flex-direction: column; overflow: auto; gap: 9px }
+  article { flex: 1 0 auto; min-height: 110px; max-height: 100% }
+  article header { min-height: 44px; padding: 8px 12px; font-size: 16px }
+  .history { padding: 12px; flex: 1 1 auto; min-height: 0 }
+  .idle { display: flex; align-items: center; gap: 10px }
+  .idle svg { width: 42px; height: 42px }
+  form { margin-top: 8px }
+  form p { margin: 6px 4px; font-size: 11px }
+  #composer { padding: 6px }
+  #send { padding: 0 10px; gap: 4px }
+  #modules { padding-top: 5px; padding-bottom: max(5px,env(safe-area-inset-bottom)) }
+  #modules button { width: 62px; height: 62px; gap: 3px; font-size: 11px }
+}
+@media (max-height: 510px) {
+  body { min-height: 470px }
+  #modules button { width: 60px; height: 60px; font-size: 11px }
+}

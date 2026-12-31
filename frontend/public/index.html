@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>AI-Hub · LLM Chat</title>
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <div id="access" role="alert" hidden>Access denied. Open AI-Hub at its configured address. Copy your draft before reloading.</div>
+  <main id="chat">
+    <aside>
+      <div id="sidebar">
+        <header>
+          <svg class="brand" viewBox="0 0 32 32" aria-hidden="true"><path d="m3 11 13-7 13 7-13 7zM3 17l13 7 13-7M3 23l13 7 13-7"/></svg>
+          AI-Hub
+          <button id="close" aria-label="Close menu">×</button>
+        </header>
+        <button id="new"><span aria-hidden="true">+</span> New chat</button>
+        <h2>Recents</h2>
+        <div id="listStatus" role="status">Loading chats…</div>
+        <nav id="recents" aria-label="Recents"></nav>
+        <nav id="drafts" aria-label="Unsent chats"></nav>
+      </div>
+    </aside>
+    <dialog aria-label="Chat menu"></dialog>
+    <section id="workspace">
+      <header>
+        <button id="menu" aria-label="Open chat menu" aria-haspopup="dialog">
+          <svg viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h12"/></svg>
+        </button>
+        <h1>LLM Chat</h1><span id="title"></span>
+      </header>
+      <div id="panels"></div>
+      <form>
+        <div id="notice">
+          <span role="status" id="message"></span>
+          <button type="button" id="retry" hidden>Retry</button>
+          <button type="button" id="carry" hidden>New chat with draft</button>
+        </div>
+        <div id="composer">
+          <textarea aria-label="Prompt" rows="2" placeholder="Ask all three models…" required></textarea>
+          <button id="send" disabled>Send <svg viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7"/></svg></button>
+        </div>
+        <p>AI can make mistakes. The models can’t see each other’s answers.</p>
+      </form>
+    </section>
+  </main>
+  <main id="barrack" hidden><h1>Training Barrack</h1><p>Coming later · Stage 2</p></main>
+  <nav id="modules" aria-label="Modules">
+    <button aria-pressed="true" id="llm">
+      <svg viewBox="0 0 24 24"><path d="M6 3h12a3 3 0 0 1 3 3v10a3 3 0 0 1-3 3h-8l-6 3v-4a3 3 0 0 1-1-2V6a3 3 0 0 1 3-3ZM8 9h8m-8 4h5"/></svg>
+      LLM Chat
+    </button>
+    <button aria-pressed="false" id="training">
+      <svg viewBox="0 0 24 24"><path d="m2 9 10-6 10 6v12H2zM6 21V11h12v10M6 14h12M6 17h12"/></svg>
+      Training Barrack
+    </button>
+  </nav>
+</body>
+</html>
