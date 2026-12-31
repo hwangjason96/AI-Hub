@@ -32,7 +32,7 @@ One prompt goes to all three models at once, and each answer appears in its own 
 - **Reminder text:** “AI can make mistakes. The models can’t see each other’s answers.” It stays under the prompt box.
 - **Recents:** past chats are listed in the left sidebar, newest first. Opening one restores all three panels.
 - **Failures:** if one model errors, hits its limit or needs a new sign-in, only its panel says so. The other two still answer.
-- **Permissions:** models only answer questions here. They can’t edit files or run commands. Only Gemini searches the web, so look to its panel for current facts and sources.
+- **Permissions:** models only answer questions here. They can’t change files or reach personal files or apps. Only Gemini searches the web, so look to its panel for current facts and sources.
 
 ## Training Barrack
 
