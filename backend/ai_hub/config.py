@@ -23,6 +23,8 @@ class Config:
     timeout: float = 300  # seconds per answer, including the one retry
     task_timeout: float = 1200  # seconds per model call in the Barrack
     test_timeout: float = 120  # seconds for all tests of a project
+    train_timeout: float = 90 * 60  # seconds for one training
+    score_timeout: float = 15 * 60  # seconds for one scoring
     test_venv: Path | None = None  # what project tests can import
     python: str = platform.python_version()
     retry_delay: float = 2

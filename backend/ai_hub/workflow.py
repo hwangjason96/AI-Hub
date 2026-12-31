@@ -20,6 +20,7 @@ from pathlib import Path
 from . import agents
 from .agents import NAMES, WRITERS, ModelFailed, Stop, failure
 from .config import Config
+from .datasets import Datasets
 from .gitwork import Changed, Git, RepoError, Unsafe
 from .runner import Runner
 from .store import Rejected, Store, now
@@ -41,12 +42,15 @@ def seconds_until(moment: str) -> float:
 
 
 class Workflow:
-    def __init__(self, config: Config, store: Store, runner: Runner, git: Git):
+    def __init__(
+        self, config: Config, store: Store, runner: Runner, git: Git, datasets: Datasets
+    ):
         self.config = config
         self.store = store
         self.tasks: Tasks = store.tasks
         self.runner = runner
         self.git = git
+        self.datasets = datasets
         self.box = TestBox(config)
         self.enabled = True  # off in tests that look at other things
         self.started = time.time()
@@ -345,7 +349,8 @@ class Workflow:
     async def _prepare(self, doc: dict):
         _, project = self._project(doc)
         main, base = await self._thread(self.git.prepare, project, doc["task_id"])
-        doc.update(base=base, head=base, diff="", _main=main)
+        preview = await self.datasets.preview(doc["project_id"])
+        doc.update(base=base, head=base, diff="", _main=main, _data=preview)
         doc["_journal"] = {"op": "branch", "old": None, "new": base}
         self._save(doc)
 
@@ -353,9 +358,10 @@ class Workflow:
         journal, task_id = doc["_journal"], doc["task_id"]
         _, project = self._project(doc)
         if journal["op"] == "merge":
-            await self._thread(
-                self.git.merge, project, task_id, doc["_main"], doc["head"], self.started
-            )
+            async with self.git.locks[doc["project_id"]]:
+                await self._thread(
+                    self.git.merge, project, task_id, doc["_main"], doc["head"], self.started
+                )
             await self._thread(self.git.drop_branch, project, task_id, {doc["head"]})
             self._close(doc, "completed", now())
             doc.update(status="merged", tag=f"merge/{task_id}", _journal=None)
@@ -393,7 +399,8 @@ class Workflow:
         row, project = self._project(doc)
         files = await self._thread(self.git.files, project, doc["head"])
         env = agents.environment(self.box.packages(), self.config.python)
-        return agents.instruction(doc["step"], doc, row, agents.snapshot(files), env)
+        source = agents.snapshot(files)
+        return agents.instruction(doc["step"], doc, row, source, env, doc.get("_data"))
 
     async def _before_launch(self, doc: dict):
         """Close an attempt cut off earlier, so that trouble found now is not put on it."""

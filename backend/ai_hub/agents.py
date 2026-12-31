@@ -117,6 +117,53 @@ def environment(packages: dict[str, str], python: str) -> str:
 - At least one test must run and not be skipped. No packages can be installed."""
 
 
+TRAINING = """Training contract. The hub trains the merged project itself, on this Pi's CPU, from two files
+at the repo root. Both belong to the compute layer.
+training.json is one JSON object of at most 16 KiB with exactly these fields:
+{"data":"dated_csv" or "synthetic","settings":{"seed":42,"steps":100,...}}
+- settings is yours to define. It needs an integer seed from 0 to 4294967295 and holds everything
+  that shapes a run. dated_csv trains on the project's data folder. synthetic is only for projects
+  that generate their own examples from the seed.
+train.py defines exactly these two entry points and does nothing else when imported:
+def train(settings, data, report, weights): ...           # returns None
+def score(settings, data, weights, eval_start): ...       # returns one finite Python float
+- data is a pathlib.Path to a read-only folder. train() finds only data/train/*.csv. score() finds
+  data/train and data/validation and, for a final score, data/final. Each file keeps its name in every
+  folder that has rows for it, is UTF-8 CSV with a header, and has the date (YYYY-MM-DD) as its
+  first column. A file can be missing from a folder. For synthetic the folder is empty.
+- report(step, loss) records training loss: step is a strictly increasing positive int and loss a
+  finite Python float (use .item()). Report at least once, including the last step, and at most
+  10,000 times.
+- weights is a pathlib.Path to one file. train() writes only the final state there, including every
+  scaling value fitted on the training data, at most 256 MiB, and nothing else beside it. score()
+  loads it read-only, on the CPU, with weights_only=True for PyTorch, and never fits anything.
+- score() returns the project's score in its own metric and units. eval_start is the first date to
+  score, as text, or None for synthetic. Score only targets dated from eval_start on whose whole
+  horizon lies inside the supplied rows. Older rows are there as history to look back on.
+- A prediction may use only what was known before its target. Never invent examples to stand in for
+  missing market data.
+- Limits: 90 minutes to train, 15 to score, 4 threads, 6 GiB of memory, 64 processes or threads and
+  512 MiB in /tmp. No network, GPU, subprocesses or DataLoader workers. One training step of a
+  3.16M-parameter transformer (batch 64, 64 days) took 2.7 seconds here. Plan for half the time limit.
+- Tests never see the data folder. Include a small, quick unittest with invented CSV files that runs
+  train() and score() end to end, checks the reports and that weights reload, and, for dated
+  predictions, that changing rows that were not yet known leaves a prediction unchanged."""
+TRAINING_FOR = {
+    "build": "This build must follow the training contract.",
+    "modify": "Keep to the training contract. If the project does not follow it yet, change that only "
+    "when the request asks for training support.",
+}
+TRAINING_AUDIT = (
+    "Also check train.py against the training contract: horizons, scaling fitted on training data only, "
+    "and any use of information that was not yet known."
+)
+NO_PREVIEW = {"notice": "No preview was taken when this task began."}
+PREVIEW_RULE = (
+    "The training data preview shows only rows the project may train on. Never copy its records into "
+    "files, replies or searches. Later rows exist but are kept from everyone."
+)
+
+
 def data(name: str, value) -> str:
     text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
     return f'<data name="{name}">\n{text}\n</data>'
@@ -148,15 +195,19 @@ def as_text(content: bytes) -> str | None:
         return None
 
 
-def instruction(step: str, doc: dict, project: dict, source: str, env: str) -> str:
-    """One complete instruction."""
+def instruction(
+    step: str, doc: dict, project: dict, source: str, env: str, preview: dict | None = None
+) -> str:
+    """One complete instruction. The critique, which can search the web, gets no preview."""
     kind = "Build this new project." if doc["type"] == "build" else "Change this project."
-    parts = [f"Step: {step}", kind, LAYERS, env, DATA_RULE]
+    parts = [f"Step: {step}", kind, LAYERS, env, TRAINING, TRAINING_FOR[doc["type"]], DATA_RULE]
     score = {k: project[k] for k in ("metric", "direction", "margin")}
     parts += [
         data("request", doc["text"]), data("goal", project["goal"]), data("score", score),
         data("source", source),
     ]  # fmt: skip
+    if step != "critique":
+        parts += [PREVIEW_RULE, data("training data preview", preview or NO_PREVIEW)]
     if step != "plan":
         parts.append(data("plan", doc["plan"]))
     if step in OWNER:
@@ -207,6 +258,7 @@ def instruction(step: str, doc: dict, project: dict, source: str, env: str) -> s
             "else is minor. verdict is block exactly when a blocking finding exists.\n"
             "- If tests failed, give at least one blocking finding for the layer that must fix it.\n"
             "- path must belong to the finding's layer. findings may be empty.",
+            TRAINING_AUDIT,
         ]  # fmt: skip
     return bounded(parts)
 

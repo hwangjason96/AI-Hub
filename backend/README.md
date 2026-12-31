@@ -49,6 +49,10 @@ The tests use a fake CLI inside the real sandbox, so they cost no tokens. Projec
 | `workflow.py` | The Barrack worker: one step per turn, pauses, decisions, recovery |
 | `agents.py` | Instructions for each Barrack step, and strict checks of every reply |
 | `gitwork.py` | Every Git operation on a project during a task |
+| `training.py` | The training worker and its requests: queue, phases, stop, recovery |
+| `runs.py` | Training runs, loss points and sampling in SQLite |
+| `datasets.py` | Checks, splits and freezes a project's CSV files, and previews training rows |
+| `trainbox.py`, `run_training.py` | Runs `train()` and `score()` in a sandbox and takes out the loss and weights |
 | `testbox.py`, `run_tests.py` | Runs a project's tests in a sandbox. Project code waits at a gate until the limits are seen to work |
 | `providers.py` | Each CLI's flags, output format and error wording |
 | `sandbox.py` | The bubblewrap command line |
@@ -107,3 +111,26 @@ commit, Claude does that task's audits.
 whole edit, then asks the other two models. Two yes votes allow that saved edit and nothing else.
 The instruction, the ballot and an unhandled reply are kept in the `payloads` table until the step
 ends, so a restart repeats no answered call.
+
+**Training** has a worker of its own beside the Barrack, one job at a time. A run pins the merged
+commit, its settings and a frozen copy of the data. Each phase (prepare, train, validate, final score)
+exports the commit again, starts a new sandbox and saves its result, so a restart repeats only the
+phase that was cut off. Loss points arrive on one pipe and the final weights on another. They are
+hashed, then renamed into `weights/<run_id>`, and the hub never loads them. A CPU weight of 10 lets
+the hub and tests go first. Limits are 90 minutes to train, 15 to score, 6 GiB, 64 threads.
+
+**Training data.** Put CSV files in `~/.local/share/ai-hub/datasets/<project_id>/`. The hub creates
+that folder but never downloads anything. To see which ID belongs to which project:
+
+```sh
+grep -H . ~/networks/*/.git/ai-hub-project-id
+```
+
+- Plain files such as `SPY.csv`, UTF-8, with a header whose first column is `date` (`YYYY-MM-DD`).
+  Nothing else may be in the folder. At most 64 MiB each and 2 GiB together.
+- The latest calendar month with at least 10 different dates is the final month, the month before
+  it is for validation, and everything earlier is for training. Later rows are ignored.
+- The hub writes a separate file per part and mounts only what a phase may read. Models see at most
+  the first two training rows of each file. It cannot see whether a column already contains
+  knowledge of the future, so leave such columns out.
+- **Train** always validates. The final month is used only when you ask for it.

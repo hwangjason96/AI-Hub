@@ -1,5 +1,6 @@
 """The HTTP contract in frontend/API.md, and the static front end."""
 
+import asyncio
 import json
 import logging
 import math
@@ -8,11 +9,13 @@ import re
 from aiohttp import web
 
 from .config import Config
+from .datasets import Datasets
 from .gitwork import Git
 from .projects import Projects
 from .repos import Repos
 from .runner import Runner
 from .store import Rejected, Store
+from .training import Training
 from .workflow import ACTIONS, Workflow
 
 log = logging.getLogger("ai_hub")
@@ -49,9 +52,25 @@ ERRORS = {
     "task_id_conflict": (409, "This task ID was already used for a different request."),
     "action_id_conflict": (409, "This action ID was already used for a different decision."),
     "task_not_found": (404, "This task does not exist."),
-    "project_busy": (409, "Finish or cancel this project's current task first."),
+    "project_busy": (409, "Finish or stop this project's current task or training run first."),
     "stale_task": (409, "The task has changed. Look at it again before deciding."),
     "action_not_allowed": (409, "That is not possible at this point."),
+    "run_id_conflict": (409, "This run ID was already used for a different request."),
+    "run_not_found": (404, "This training run does not exist."),
+    "stale_run": (409, "The run has changed. Look at it again before deciding."),
+    "run_busy": (409, "Wait for this project's current run, or stop it first."),
+    "training_missing": (
+        409,
+        "Merge a project with train.py and training.json first. Ask Modify to add training support.",
+    ),
+    "repo_changed": (409, "The project's repo was changed outside the hub."),
+    "unsafe_path": (
+        409,
+        "The project holds a link, an unsupported file type or a path the hub cannot use.",
+    ),
+    "context_limit": (409, "The project's files are too large to train."),
+    "invalid_training_config": (409, "The project's training.json is not valid. Ask Modify to fix it."),
+    "repo_error": (500, "A Git operation on the project's repo failed."),
     "internal_error": (500, "The hub had a problem. Try again."),
 }
 
@@ -158,6 +177,28 @@ async def read_action(request: web.Request) -> dict:
     return body
 
 
+async def read_run(request: web.Request) -> dict:
+    body = await read_json(request, {"run_id"}, "invalid_request")
+    if not is_id(body["run_id"]):
+        raise Rejected("invalid_request")
+    return body
+
+
+async def read_final(request: web.Request) -> dict:
+    body = await read_json(request, {"action_id", "version"}, "invalid_request")
+    version = body["version"]
+    if not is_id(body["action_id"]) or type(version) is not int or not 0 < version < 2**53:
+        raise Rejected("invalid_request")
+    return body
+
+
+async def read_stop(request: web.Request) -> dict:
+    body = await read_json(request, {"action_id", "target"}, "invalid_request")
+    if not is_id(body["action_id"]) or body["target"] not in ("training", "final"):
+        raise Rejected("invalid_request")
+    return body
+
+
 def read_margin(value) -> float:
     if type(value) not in (int, float):
         raise Rejected("invalid_request")
@@ -206,9 +247,20 @@ class Hub:
         self.runner = Runner(config, self.store)
         self.runner.recover()
         repos = Repos(config.networks, config.git)
-        self.workflow = Workflow(config, self.store, self.runner, Git(repos, config.data))
-        self.projects = Projects(self.store, repos, self.workflow.wake)
+        git, self.datasets = Git(repos, config.data), Datasets(config.data)
+        self.workflow = Workflow(config, self.store, self.runner, git, self.datasets)
+        self.training = Training(config, self.store, git, self.datasets)
+        self.projects = Projects(self.store, repos, self.project_ready)
         self.projects.recover()
+        self.project_ready()
+
+    def project_ready(self):
+        """At startup and after a project is created."""
+        try:
+            self.datasets.prepare([p["project_id"] for p in self.store.projects()])
+        except OSError as problem:
+            log.error("data folders: %s", problem.strerror)
+        self.workflow.wake()
 
     async def handle(self, request: web.Request) -> web.StreamResponse:
         try:
@@ -271,6 +323,35 @@ class Hub:
                 raise Rejected("invalid_request")
             receipt, new = self.workflow.act(match[1], **body)
             return reply(receipt, 202 if new else 200)
+        if (match := re.fullmatch(r"/api/projects/([^/]+)/runs", path)) and (
+            reading or request.method == "POST"
+        ):
+            if reading:
+                query = list(request.query.items())
+                if not is_id(match[1]) or len(query) > 1 or not all(
+                    name == "before" and is_id(value) for name, value in query
+                ):
+                    raise Rejected("invalid_request")
+                found = await self.training.listing(match[1], request.query.get("before"))
+                if code := found["reason"]:
+                    found["reason"] = {"code": code, "message": ERRORS[code][1]}
+                return reply(found)
+            body = await read_run(request)
+            if not is_id(match[1]) or request.query:
+                raise Rejected("invalid_request")
+            receipt, new = await self.training.train(match[1], body["run_id"])
+            return reply(receipt, 202 if new else 200)
+        if match := re.fullmatch(r"/api/runs/([^/]+)(/final|/stop)?", path):
+            if reading if not match[2] else request.method == "POST":
+                read = {"/final": read_final, "/stop": read_stop}.get(match[2])
+                body = await read(request) if read else {}
+                if not is_id(match[1]) or request.query:
+                    raise Rejected("invalid_request")
+                if not read:
+                    return reply(self.training.read(match[1]))
+                act = self.training.final if match[2] == "/final" else self.training.stop_run
+                receipt, new = act(match[1], **body)
+                return reply(receipt, 202 if new else 200)
         if match := re.fullmatch(r"/api/projects/([^/]+)/archive", path):
             if request.method == "POST":
                 await read_json(request, set(), "invalid_request")
@@ -300,9 +381,10 @@ class Hub:
 
     async def start(self, _app=None):
         self.workflow.start()
+        self.training.start()
 
     async def close(self, _app=None):
-        await self.workflow.stop()
+        await asyncio.gather(self.workflow.stop(), self.training.stop())
         await self.projects.stop()
         await self.runner.stop()
         self.store.close()

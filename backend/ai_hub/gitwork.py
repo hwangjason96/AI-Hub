@@ -4,11 +4,13 @@ Work happens on objects and refs, never in a checkout, until a merge. All functi
 synchronous and safe to repeat: each checks where a ref is before moving it.
 """
 
+import asyncio
 import hashlib
 import os
 import stat
 import subprocess
 import tempfile
+from collections import defaultdict
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -29,6 +31,10 @@ class Unsafe(Exception):
     """The repo holds something other than regular files with plain paths."""
 
 
+class TooLarge(Exception):
+    """The files of a commit are over the limit together."""
+
+
 class RepoError(Exception):
     """Git or the repo's files failed."""
 
@@ -45,6 +51,8 @@ class Git:
     def __init__(self, repos: Repos, scratch: Path):
         self.repos = repos
         self.scratch = scratch
+        # Per project: held while main moves, and while something relies on main and the checkout.
+        self.locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 
     @contextmanager
     def open(self, project: tuple[str, str]):
@@ -168,10 +176,24 @@ class Git:
         if self.rev(repo, MAIN) != main or self.rev(repo, branch(task_id)) != head:
             raise Changed("refs")
 
-    def files(self, project, commit: str) -> dict[str, tuple[str, bytes]]:
+    def merged(self, project, wanted: tuple[str, ...]) -> tuple[str | None, set[str]]:
+        """main of a clean repo, and which of these paths it has."""
+        with self.open(project) as repo:
+            self.clean(repo)
+            main = self.rev(repo, MAIN)
+            if not main:
+                return None, set()
+            listing = self.run(repo, "ls-tree", "-z", "--name-only", main, "--", *wanted).stdout
+            return main, {name.decode() for name in listing.split(b"\0")[:-1]}
+
+    def files(
+        self, project, commit: str, limit: int | None = None
+    ) -> dict[str, tuple[str, bytes]]:
         """path -> (mode, content)"""
         with self.open(project) as repo:
             tree = self.tree(repo, commit)
+            if limit is not None and sum(size for _, _, size in tree.values()) > limit:
+                raise TooLarge
             contents = self.read(repo, [blob for _, blob, _ in tree.values()])
             return {
                 path: (mode, content)
@@ -224,10 +246,10 @@ class Git:
             )  # fmt: skip
             return done.stdout.decode(errors="replace")
 
-    def export(self, project, commit: str, target: Path):
+    def export(self, project, commit: str, target: Path, limit: int | None = None):
         """Plain files of a commit in a new folder, without Git metadata."""
         target.mkdir()
-        for path, (mode, content) in self.files(project, commit).items():
+        for path, (mode, content) in self.files(project, commit, limit).items():
             file = target / path
             file.parent.mkdir(parents=True, exist_ok=True)
             file.write_bytes(content)

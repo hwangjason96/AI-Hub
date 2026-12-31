@@ -53,11 +53,13 @@ def memory_used(group: Path) -> int:
 
 
 class TestBox:
+    kind = "test"
+
     def __init__(self, config: Config):
         self.config = config
         # Named after the data folder, so that two hubs never touch each other's jobs.
         owner = hashlib.sha256(str(config.data).encode()).hexdigest()[:10]
-        self.prefix = f"ai-hub-test-{owner}-"
+        self.prefix = f"ai-hub-{self.kind}-{owner}-"
         self.memory = MEMORY
         self.interval = 1.0
 
@@ -77,19 +79,31 @@ class TestBox:
         return found
 
     def command(self, unit: str, project: Path, report: int, gate: int) -> list[str]:
+        return self._command(
+            unit, project, SCRIPT, [str(report), str(gate), "/project"],
+            ["--size", str(WRITABLE), "--tmpfs", "/tmp"],
+        )  # fmt: skip
+
+    def _limits(self) -> dict[str, str]:
+        """What must be read back from the scope's cgroup before project code runs."""
+        return {"pids.max": str(TASKS)}
+
+    def _command(
+        self, unit: str, project: Path, script: Path, args: list[str], mounts: list[str],
+        properties=(),
+    ) -> list[str]:  # fmt: skip
         cmd = [
             "systemd-run", "--user", "--scope", "--quiet", "--collect", f"--unit={unit}",
-            "-p", f"TasksMax={TASKS}", "--",
+            "-p", f"TasksMax={TASKS}", *properties, "--",
             self.config.bwrap, "--unshare-all", "--die-with-parent", "--new-session",
             "--clearenv", "--ro-bind", "/usr", "/usr",
             "--symlink", "usr/bin", "/bin", "--symlink", "usr/sbin", "/sbin",
             "--symlink", "usr/lib", "/lib",
-            "--proc", "/proc", "--dev", "/dev", "--remount-ro", "/dev",
-            "--size", str(WRITABLE), "--tmpfs", "/tmp",
+            "--proc", "/proc", "--dev", "/dev", "--remount-ro", "/dev", *mounts,
             "--ro-bind-try", "/etc/ld.so.cache", "/etc/ld.so.cache",
             "--ro-bind-try", "/etc/localtime", "/etc/localtime",
             "--ro-bind", str(self.config.test_venv), "/opt/venv",
-            "--ro-bind", str(SCRIPT), "/opt/run_tests.py",
+            "--ro-bind", str(script), f"/opt/{script.name}",
             "--ro-bind", str(project), "/project", "--chdir", "/project",
             "--remount-ro", "/",
         ]  # fmt: skip
@@ -98,8 +112,7 @@ class TestBox:
             "OMP_NUM_THREADS": "4", "OPENBLAS_NUM_THREADS": "4",
         }.items():  # fmt: skip
             cmd += ["--setenv", key, value]
-        return cmd + ["--", "/opt/venv/bin/python", "-I", "-B", "/opt/run_tests.py",
-                      str(report), str(gate), "/project"]  # fmt: skip
+        return cmd + ["--", "/opt/venv/bin/python", "-I", "-B", f"/opt/{script.name}", *args]
 
     async def run(self, project: Path) -> dict:
         """The tests object of the API, without head."""
@@ -157,7 +170,7 @@ class TestBox:
         return bytes(kept), truncated
 
     async def _group(self, process, unit: str) -> Path:
-        """The scope's cgroup, once its limit is seen to be in force."""
+        """The scope's cgroup, once its limits are seen to be in force."""
         for _ in range(500):
             if process.returncode is not None:
                 raise SandboxError("the sandbox did not start")
@@ -165,12 +178,13 @@ class TestBox:
                 path = Path("/proc", str(process.pid), "cgroup").read_text().strip().split(":", 2)[2]
                 if path.endswith("/" + unit):
                     group = CGROUPS / path.lstrip("/")
-                    if (group / "pids.max").read_text().strip() == str(TASKS):
+                    wanted = self._limits()
+                    if {name: (group / name).read_text().strip() for name in wanted} == wanted:
                         return group
             except (OSError, IndexError):
                 pass
             await asyncio.sleep(0.01)
-        raise SandboxError("the process limit is not in force")
+        raise SandboxError("the limits are not in force")
 
     async def _ready(self, process, group: Path, report: int):
         """Wait for the test script, held at its gate, and see that memory can be measured."""
@@ -178,28 +192,40 @@ class TestBox:
             if said := self._read(report):
                 if said != b"started\n":
                     raise SandboxError("the sandbox did not start")
-                try:
-                    if await asyncio.to_thread(memory_used, group) > 0:
-                        return
-                except (OSError, ValueError) as problem:
-                    raise SandboxError("memory cannot be watched") from problem
-                raise SandboxError("memory cannot be watched")
+                return await self._measurable(group)
             if process.returncode is not None:
                 break
             await asyncio.sleep(0.01)
         raise SandboxError("the sandbox did not start")
 
-    async def _watch(self, process, group: Path) -> str | None:
-        """Wait for the end. Returns the limit that was passed, if any."""
-        deadline = time.monotonic() + self.config.test_timeout
-        waiting = asyncio.ensure_future(process.wait())
+    @staticmethod
+    async def _measurable(group: Path):
+        try:
+            if await asyncio.to_thread(memory_used, group) > 0:
+                return
+        except (OSError, ValueError) as problem:
+            raise SandboxError("memory cannot be watched") from problem
+        raise SandboxError("memory cannot be watched")
+
+    async def _watch(
+        self, process, group: Path, seconds: float | None = None, trouble=None, tick=None
+    ) -> str | None:
+        """Wait for the end, or for the trouble event. Returns the limit that was passed, if any."""
+        deadline = time.monotonic() + (seconds or self.config.test_timeout)
+        waiting = {asyncio.ensure_future(process.wait())}
+        if trouble:
+            waiting.add(asyncio.ensure_future(trouble.wait()))
         try:
             while True:
                 left = deadline - time.monotonic()
                 if left <= 0:
                     return "timeout"
-                await asyncio.wait({waiting}, timeout=min(self.interval, left))
-                if waiting.done():
+                done, _ = await asyncio.wait(
+                    waiting, timeout=min(self.interval, left), return_when=asyncio.FIRST_COMPLETED
+                )
+                if tick:
+                    tick()
+                if done:
                     return None
                 try:
                     used = await asyncio.to_thread(memory_used, group)
@@ -210,7 +236,8 @@ class TestBox:
                 if used > self.memory:
                     return "resource_limit"
         finally:
-            waiting.cancel()
+            for one in waiting:
+                one.cancel()
 
     @staticmethod
     def _kill(process, group: Path | None):

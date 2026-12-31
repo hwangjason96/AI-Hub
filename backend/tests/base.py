@@ -21,6 +21,7 @@ def new_id() -> str:
 class HubCase(unittest.IsolatedAsyncioTestCase):
     timeout = 20.0
     works = False  # whether the Barrack worker runs
+    trains = False  # whether the training worker runs
 
     async def asyncSetUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -60,6 +61,7 @@ class HubCase(unittest.IsolatedAsyncioTestCase):
         self.app = make_app(self.config)
         self.hub = self.app[HUB]
         self.hub.workflow.enabled = self.works
+        self.hub.training.enabled = self.trains
         self.client = TestClient(TestServer(self.app))
         await self.client.start_server()
 

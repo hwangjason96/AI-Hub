@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from .config import MODELS
+from .runs import Runs
 from .tasks import Tasks
 
 MAX_TURNS = 100
@@ -81,6 +82,7 @@ class Store:
         if "created" not in {r[1] for r in self.db.execute("PRAGMA table_info(projects)")}:
             self.db.execute("ALTER TABLE projects ADD COLUMN created TEXT")
         self.tasks = Tasks(self)
+        self.runs = Runs(self)
 
     def close(self):
         self.db.close()
@@ -335,7 +337,9 @@ class Store:
         return self._full(project_id)
 
     def archive_project(self, project_id: str):
-        if self.is_active(project_id) and self.tasks.busy(project_id):
+        if self.is_active(project_id) and (
+            self.tasks.busy(project_id) or self.runs.active(project_id)
+        ):
             raise Rejected("project_busy")
         changed = self.db.execute(
             "UPDATE projects SET archived = 1 WHERE project_id = ? AND status = 'ready'",
