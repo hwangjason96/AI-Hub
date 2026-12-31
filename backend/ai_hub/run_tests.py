@@ -1,4 +1,4 @@
-"""Runs inside the test sandbox: python -I -B run_tests.py RESULT_FD PROJECT
+"""Runs inside the test sandbox: python -I -B run_tests.py RESULT_FD GATE_FD PROJECT
 
 Reports counts on their own pipe, so that nothing a test prints is read as a result.
 """
@@ -17,9 +17,13 @@ def names(root: Path) -> list[str]:
 
 
 def main():
-    report, root = int(sys.argv[1]), Path(sys.argv[2])
+    report, gate, root = int(sys.argv[1]), int(sys.argv[2]), Path(sys.argv[3])
     os.set_inheritable(report, False)
     os.write(report, b"started\n")
+    # No project code runs until the hub has seen the limits in force.
+    if os.read(gate, 1) != b"g":
+        sys.exit(1)
+    os.close(gate)
     sys.path.append(str(root))  # last, so a project file cannot replace a trusted module
     sys.argv = ["unittest"]
     suite, broken = unittest.TestSuite(), 0

@@ -10,6 +10,7 @@ import tempfile
 import time
 import uuid
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 
 from .config import MODELS, Config
@@ -184,10 +185,13 @@ class Runner:
                     out, err = await self._exec(
                         self.command(cwd, model, state, args, role), prompt
                     )
+            outcome = provider.parse(out, err)
+            outcome.worked, outcome.refused = provider.began(out)
         except TimeoutError:
             return Outcome(code="timeout", worked=True)
-        outcome = provider.parse(out, err)
-        outcome.worked, outcome.refused = provider.began(out)
+        except Exception as error:
+            log.error("%s: hub error %s", model, type(error).__name__)
+            return Outcome(code="model_error")
         if outcome.code == "limit_reached" and not outcome.reset_at:
             outcome.reset_at = await self._reset_time(model)
         return outcome
@@ -302,4 +306,12 @@ def agy_limit(usage: dict) -> tuple[bool, str | None]:
         for bucket in group["buckets"]
         if bucket["id"].startswith("gemini") and bucket.get("remaining_fraction", 1) <= 0
     ]
-    return bool(full), max((b["reset_time"] for b in full if b.get("reset_time")), default=None)
+    times = []
+    for bucket in full:
+        try:
+            moment = datetime.fromisoformat(bucket["reset_time"])
+            if moment.tzinfo:
+                times.append(moment.timestamp())
+        except (KeyError, TypeError, ValueError):
+            pass  # no usable time, so the hub checks every 30 minutes instead
+    return bool(full), utc(max(times)) if times else None

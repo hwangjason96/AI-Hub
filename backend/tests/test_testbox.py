@@ -1,10 +1,13 @@
+import asyncio
 import subprocess
 import tempfile
 import textwrap
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+from ai_hub import testbox
 from ai_hub.config import Config
 from ai_hub.testbox import OUTPUT, SandboxError, TestBox, user_bus
 
@@ -149,3 +152,55 @@ class BoxTest(unittest.IsolatedAsyncioTestCase):
         self.box.config.test_venv = self.home / "none"
         with self.assertRaises(SandboxError):
             await self.box.run(self.source)
+
+    async def test_no_project_code_without_limits(self):
+        self.case("print('PROJECT CODE RAN')")
+        collected = []
+        real = self.box._collect
+
+        async def collect(stream):
+            collected.append(await real(stream))
+            return collected[-1]
+
+        def broken(group):
+            raise PermissionError
+
+        for name, change in {
+            "processes": patch.object(testbox, "TASKS", "max"),
+            "memory": patch.object(testbox, "memory_used", broken),
+            "memory reads nothing": patch.object(testbox, "memory_used", lambda group: 0),
+        }.items():
+            with self.subTest(name), patch.object(self.box, "_collect", collect), change:
+                if name == "processes":  # the limit asked for is not the one in force
+                    command = self.box.command
+                    def unlimited(*args):
+                        return [a.replace("TasksMax=max", "TasksMax=99") for a in command(*args)]
+                    with patch.object(self.box, "command", unlimited):
+                        with self.assertRaises(SandboxError):
+                            await self.box.run(self.source)
+                else:
+                    with self.assertRaises(SandboxError):
+                        await self.box.run(self.source)
+                self.assertNotIn(b"PROJECT CODE RAN", collected.pop()[0])
+
+    async def test_cancelling_waits_until_the_job_is_gone(self):
+        self.case("import time; time.sleep(60)")
+        gone, real, watch = [], self.box._gone, self.box._watch
+        started = asyncio.Event()
+
+        async def note(group):
+            await real(group)
+            gone.append(group)
+
+        async def watching(*args):
+            started.set()
+            return await watch(*args)
+
+        with patch.object(self.box, "_gone", note), patch.object(self.box, "_watch", watching):
+            job = asyncio.create_task(self.box.run(self.source))
+            await asyncio.wait_for(started.wait(), 20)
+            job.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await job
+        self.assertEqual(len(gone), 1)
+        self.assertIsNotNone(gone[0])

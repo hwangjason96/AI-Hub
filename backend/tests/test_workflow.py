@@ -13,6 +13,7 @@ from unittest.mock import patch
 from ai_hub import agents, workflow
 from ai_hub.agents import Stop
 from ai_hub.providers import Outcome
+from ai_hub.runner import agy_limit
 from ai_hub.store import Store
 from ai_hub.tasks import TERMINAL
 
@@ -321,6 +322,19 @@ class FlowTest(TaskCase):
         await self.modify(project_id, task_id=(c := new_id()))
         self.assertEqual((await self.until(c, "failed"))["error"]["code"], "repo_changed")
 
+    async def test_a_path_the_hub_cannot_use_costs_no_call(self):
+        project_id, build = await self.project()
+        await self.merged(build)
+        self.asked.clear()
+        (self.networks / "Digits/back\\slash").write_text("x")
+        self.git("Digits", "add", "-A")
+        self.git("Digits", "-c", "user.name=me", "-c", "user.email=me@localhost",
+                 "commit", "-qm", "mine")  # fmt: skip
+        await self.modify(project_id, task_id=(change := new_id()))
+        doc = await self.until(change, "failed")
+        self.assertEqual((doc["error"]["code"], doc["calls"]), ("unsafe_path", 0))
+        self.assertEqual(self.asked, [])
+
     async def test_hooks_and_attributes_of_the_project_do_nothing(self):
         project_id, task_id = await self.project()
         hook = self.networks / "Digits/.git/hooks"
@@ -428,6 +442,40 @@ class PauseTest(TaskCase):
             _, task_id = await self.project(f"n-{code}".replace("_", "-"))
             doc = await self.until(task_id, "failed")
             self.assertEqual((doc["error"]["code"], doc["calls"], len(self.asked)), (code, 1, 1))
+
+    async def test_cancel_just_as_a_queued_task_is_picked(self):
+        real, versions = self.flow._turn, []
+
+        async def turn(task_id):
+            doc = await self.task(task_id)
+            if doc["status"] == "queued":
+                await self.do(doc, "cancel")
+                versions.append((await self.task(task_id))["version"])
+            await real(task_id)
+
+        self.flow._turn = turn
+        _, task_id = await self.project()
+        for _ in range(500):
+            if versions:
+                break
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.2)
+        doc = await self.task(task_id)
+        self.assertEqual((doc["status"], doc["version"]), ("cancelled", versions[0]))
+        self.assertEqual((self.refs(), self.asked), ([], []))
+        self.assertIsNone(self.hub.store.tasks.load(task_id).get("_journal"))
+
+    async def test_cancelling_a_pause_clears_its_error(self):
+        self.script["plan"] = [Outcome(code="limit_reached")]
+        _, task_id = await self.project()
+        await self.do(await self.until(task_id, "limit_reached"), "cancel")
+        self.assertIsNone((await self.until(task_id, "cancelled"))["error"])
+
+    async def test_a_refusal_without_text(self):
+        self.script["plan"] = [Outcome(code="model_error", refused=True, worked=True)]
+        _, task_id = await self.project()
+        doc = await self.until(task_id, "failed")
+        self.assertEqual((doc["error"]["code"], doc["error"]["model"]), ("refused", "gpt"))
 
     async def test_cancel_while_a_model_a_probe_or_tests_run(self):
         ended = []
@@ -693,13 +741,13 @@ class RestartTest(TaskCase):
         self.assertEqual([(s["step"], s["status"]) for s in doc["steps"]][:2],
                          [("plan", "interrupted"), ("plan", "completed")])  # fmt: skip
 
-    async def half_merge(self, spoil):
+    async def half_merge(self, spoil, text="V = 9\n"):
         """Stop at a merge, let spoil() leave a mess in the checkout, and start again."""
         project_id, build = await self.project()
         await self.merged(build)
         (self.networks / "Digits/tests").mkdir(exist_ok=True)
         self.script["compute"] = [json.dumps({"files": [
-            {"path": "model.py", "text": "V = 9\n"}, {"path": "new.py", "text": "N = 1\n"}]})]
+            {"path": "model.py", "text": text}, {"path": "new.py", "text": "N = 1\n"}]})]
         await self.modify(project_id, task_id=(change := new_id()))
         doc = await self.to_review(change)
 
@@ -726,6 +774,32 @@ class RestartTest(TaskCase):
         self.assertEqual(self.rev("main"), doc["head"])
         self.assertEqual((self.networks / "Digits/new.py").read_text(), "N = 1\n")
         self.assertTidy()
+
+    async def test_half_finished_deletion_is_completed(self):
+        def spoil(repo, head):  # the index is already new, the files are still old
+            subprocess.run(["git", "read-tree", head], cwd=repo, check=True)
+
+        change, doc = await self.half_merge(spoil, text=None)
+        await self.until(change, "merged")
+        self.assertEqual(self.rev("main"), doc["head"])
+        self.assertFalse((self.networks / "Digits/model.py").exists())
+        self.assertTidy()
+
+    async def test_your_conflict_is_left_alone(self):
+        def spoil(repo, head):
+            def git(*args, data=""):
+                return subprocess.run(["git", *args], cwd=repo, check=True, input=data,
+                                      capture_output=True, text=True).stdout  # fmt: skip
+
+            blob = git("rev-parse", "main:model.py").strip()
+            entries = "".join(f"100644 {blob} {n}\tmodel.py\n" for n in (1, 2))
+            git("update-index", "--index-info", data=f"0 {'0' * 40}\tmodel.py\n{entries}")
+
+        change, doc = await self.half_merge(spoil, text=None)
+        self.assertEqual((await self.until(change, "failed"))["error"]["code"], "repo_changed")
+        self.assertNotEqual(self.rev("main"), doc["head"])
+        unmerged = self.git("Digits", "ls-files", "-u").stdout
+        self.assertEqual(len(unmerged.splitlines()), 2)
 
     async def test_half_finished_checkout_with_your_changes_is_left_alone(self):
         def spoil(repo, head):
@@ -837,6 +911,15 @@ class CliTest(TaskCase):
         await self.do(doc, "resume")
         await self.until(task_id, "awaiting_approval")
 
+    async def test_a_cli_that_cannot_start_is_a_model_error(self):
+        async def broken(*_):
+            raise PermissionError
+
+        self.hub.runner._exec = broken
+        _, task_id = await self.project()
+        doc = await self.until(task_id, "failed")
+        self.assertEqual((doc["error"]["code"], doc["error"]["model"]), ("model_error", "gpt"))
+
     def test_what_counts_as_work(self):
         from ai_hub.providers import PROVIDERS
 
@@ -939,6 +1022,17 @@ class ReplyTest(unittest.TestCase):
         self.refuses("context_limit", agents.snapshot, {"a": ("", b"x" * (agents.MAX_FILE + 1))})
         many = {str(i): ("", b"x" * 60_000) for i in range(5)}
         self.refuses("context_limit", agents.snapshot, many)
+
+    def test_gemini_reset_times(self):
+        def limit(*times):
+            buckets = [{"id": "gemini-5h", "remaining_fraction": 0, "reset_time": t} for t in times]
+            return agy_limit({"command": {"data": {"groups": [{"buckets": buckets}]}}})
+
+        self.assertEqual(limit("2027-01-15T08:00:00Z"), (True, "2027-01-15T08:00:00Z"))
+        self.assertEqual(limit("2027-01-15T10:00:00+02:00", "2027-01-15T07:00:00Z"),
+                         (True, "2027-01-15T08:00:00Z"))  # fmt: skip
+        for bad in ("2027-01-15T08:00:00", "soon", None, 5):
+            self.assertEqual(limit(bad), (True, None))
 
     def test_reset_times(self):
         soon = workflow.later(100)

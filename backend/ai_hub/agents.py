@@ -47,7 +47,7 @@ class Stop(Exception):
 
 def failure(code: str, model: str | None, message: str | None = None, reset_at=None) -> dict:
     if code == "unsafe_path" and not model:
-        message = message or "The project holds a link or another unsupported file type."
+        message = message or "The project holds a link, an unsupported file type or a path the hub cannot use."
     text = message or MESSAGES[code].format(name=NAMES.get(model, "The hub"))
     return {"code": code, "message": text, "model": model, "reset_at": reset_at}
 

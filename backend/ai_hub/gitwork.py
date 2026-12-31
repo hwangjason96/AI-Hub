@@ -12,6 +12,7 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
+from .agents import safe_path
 from .repos import Repos, folder
 
 ZERO = "0" * 40
@@ -25,7 +26,7 @@ class Changed(Exception):
 
 
 class Unsafe(Exception):
-    """The repo holds something other than regular files."""
+    """The repo holds something other than regular files with plain paths."""
 
 
 def branch(task_id: str) -> str:
@@ -110,9 +111,12 @@ class Git:
             if kind != "blob" or mode not in ("100644", "100755"):
                 raise Unsafe
             try:
-                found[path.decode()] = (mode, blob, int(size))
+                name = path.decode()
             except UnicodeDecodeError:
                 raise Unsafe from None
+            if not safe_path(name):
+                raise Unsafe
+            found[name] = (mode, blob, int(size))
         return found
 
     def read(self, repo: int, blobs: list[str]) -> list[bytes]:
@@ -239,7 +243,10 @@ class Git:
                     self.clean(repo)
                 except Changed:
                     self.only_ours(repo, main, head)
+                    if main:  # so that Git still knows which files head deletes
+                        self.run(repo, "read-tree", main)
                     self.run(repo, "read-tree", "--reset", "-u", head)
+                    self.only_ours(repo, head, head)
                     self.move(repo, MAIN, main, head)
                 else:
                     if main:
@@ -262,7 +269,9 @@ class Git:
         for entry in self.run(repo, "ls-files", "-s", "-z").stdout.split(b"\0")[:-1]:
             info, path = entry.split(b"\t", 1)
             mode, blob, stage = info.decode().split()
-            index[path.decode(errors="replace")] = (mode, blob) if stage == "0" else None
+            if stage != "0":
+                raise Changed("conflict")  # the hub only fast-forwards, so this is yours
+            index[path.decode(errors="replace")] = (mode, blob)
         for here, folders, files, fd in os.fwalk(".", dir_fd=repo):
             if here == ".":
                 folders.remove(".git")

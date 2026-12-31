@@ -109,7 +109,7 @@ class Workflow:
         elif action in ("cancel", "reject", "discard"):
             doc["_outcome"] = {"cancel": "cancelled", "reject": "rejected"}.get(action, "discarded")
             self._close(doc, "cancelled" if action == "cancel" else "completed", at)
-            doc["status"] = "cancelling"
+            doc["status"], doc["error"] = "cancelling", None
         elif action == "wait":
             doc["status"] = "waiting_reset"
             doc["_waits"] = True
@@ -191,6 +191,8 @@ class Workflow:
 
     async def _turn(self, task_id: str):
         doc = self.tasks.load(task_id)
+        if doc["status"] not in ("queued", "running", "cancelling"):
+            return  # decided between being picked and getting here
         try:
             if doc["status"] == "queued":
                 doc["status"], doc["step"] = "running", "plan"
@@ -335,7 +337,9 @@ class Workflow:
         began = time.monotonic()
         outcome = await self.runner.agent(model, step, text)
         seconds = round(time.monotonic() - began, 1)
-        code = outcome.code or ("refused" if outcome.refused else "")
+        code = outcome.code
+        if outcome.refused and code in ("", "model_error"):
+            code = "refused"  # a refusal often comes with no text, which parses as an error
         doc = self.tasks.load(doc["task_id"])
         log.info("task=%s step=%s model=%s result=%s seconds=%.1f",
                  doc["task_id"], step, model, code or "answered", seconds)  # fmt: skip
@@ -370,6 +374,8 @@ class Workflow:
     async def _probe(self, task_id: str):
         """A limit may be over. Ask for free where possible, otherwise try the step again."""
         doc = self.tasks.load(task_id)
+        if doc["status"] != "waiting_reset":
+            return
         model = doc["error"]["model"]
         used_up, reset_at = await self.runner.usage(model)
         doc = self.tasks.load(task_id)

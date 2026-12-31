@@ -76,7 +76,7 @@ class TestBox:
                 found[name] = version
         return found
 
-    def command(self, unit: str, project: Path, report: int) -> list[str]:
+    def command(self, unit: str, project: Path, report: int, gate: int) -> list[str]:
         cmd = [
             "systemd-run", "--user", "--scope", "--quiet", "--collect", f"--unit={unit}",
             "-p", f"TasksMax={TASKS}", "--",
@@ -99,38 +99,45 @@ class TestBox:
         }.items():  # fmt: skip
             cmd += ["--setenv", key, value]
         return cmd + ["--", "/opt/venv/bin/python", "-I", "-B", "/opt/run_tests.py",
-                      str(report), "/project"]  # fmt: skip
+                      str(report), str(gate), "/project"]  # fmt: skip
 
     async def run(self, project: Path) -> dict:
         """The tests object of the API, without head."""
         if not (self.config.test_venv / "bin/python").exists():
             raise SandboxError("no test environment")
         unit = f"{self.prefix}{uuid.uuid4().hex}.scope"
-        read, write = os.pipe()
-        os.set_blocking(read, False)
+        report, write = os.pipe()
+        gate, release = os.pipe()
+        os.set_blocking(report, False)
         process = group = None
         try:
-            process = await asyncio.create_subprocess_exec(
-                *self.command(unit, project, write), pass_fds=(write,), env=user_bus(),
-                stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT, start_new_session=True,
-            )  # fmt: skip
-            os.close(write)
-            write = None
+            try:
+                process = await asyncio.create_subprocess_exec(
+                    *self.command(unit, project, write, gate), pass_fds=(write, gate),
+                    env=user_bus(), stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+                    start_new_session=True,
+                )  # fmt: skip
+            except OSError as problem:
+                raise SandboxError("the sandbox cannot be launched") from problem
+            finally:
+                os.close(write)
+                os.close(gate)
             reading = asyncio.create_task(self._collect(process.stdout))
             try:
                 group = await self._group(process, unit)
+                await self._ready(process, group, report)
+                os.write(release, b"g")
                 stopped = await self._watch(process, group)
             finally:
                 self._kill(process, group)
                 await process.wait()
                 output, truncated = await reading
-            await self._gone(group)
-            return self._result(process.returncode, stopped, self._report(read), output, truncated)
+                await self._gone(group)
+            return self._result(process.returncode, stopped, self._read(report), output, truncated)
         finally:
-            os.close(read)
-            if write is not None:
-                os.close(write)
+            os.close(report)
+            os.close(release)
 
     async def _collect(self, stream) -> tuple[bytes, bool]:
         kept, truncated = bytearray(), False
@@ -140,11 +147,11 @@ class TestBox:
             truncated |= len(chunk) > room
         return bytes(kept), truncated
 
-    async def _group(self, process, unit: str) -> Path | None:
-        """The scope's cgroup, once its limit is seen to be in force. None if it ended first."""
+    async def _group(self, process, unit: str) -> Path:
+        """The scope's cgroup, once its limit is seen to be in force."""
         for _ in range(500):
             if process.returncode is not None:
-                return None
+                raise SandboxError("the sandbox did not start")
             try:
                 path = Path("/proc", str(process.pid), "cgroup").read_text().strip().split(":", 2)[2]
                 if path.endswith("/" + unit):
@@ -156,7 +163,24 @@ class TestBox:
             await asyncio.sleep(0.01)
         raise SandboxError("the process limit is not in force")
 
-    async def _watch(self, process, group: Path | None) -> str | None:
+    async def _ready(self, process, group: Path, report: int):
+        """Wait for the test script, held at its gate, and see that memory can be measured."""
+        for _ in range(3000):
+            if said := self._read(report):
+                if said != b"started\n":
+                    raise SandboxError("the sandbox did not start")
+                try:
+                    if await asyncio.to_thread(memory_used, group) > 0:
+                        return
+                except (OSError, ValueError) as problem:
+                    raise SandboxError("memory cannot be watched") from problem
+                raise SandboxError("memory cannot be watched")
+            if process.returncode is not None:
+                break
+            await asyncio.sleep(0.01)
+        raise SandboxError("the sandbox did not start")
+
+    async def _watch(self, process, group: Path) -> str | None:
         """Wait for the end. Returns the limit that was passed, if any."""
         deadline = time.monotonic() + self.config.test_timeout
         waiting = asyncio.ensure_future(process.wait())
@@ -203,23 +227,21 @@ class TestBox:
         raise SandboxError("the test job did not end")
 
     @staticmethod
-    def _report(read: int) -> list[bytes]:
+    def _read(report: int) -> bytes:
         try:
-            return os.read(read, 65536).splitlines()
+            return os.read(report, 65536)
         except BlockingIOError:
-            return []
+            return b""
 
     @staticmethod
     def _result(code, stopped, report, output, truncated) -> dict:
-        if not stopped and report[:1] != [b"started"]:
-            raise SandboxError("the sandbox did not start")
         reason = stopped
         if not reason:
             try:
-                counts = json.loads(report[1])
+                counts = json.loads(report)
                 numbers = [counts[k] for k in ("ran", "skipped", "failures", "errors",
                                                "unexpected")]  # fmt: skip
-                if len(report) != 2 or any(type(n) is not int or n < 0 for n in numbers):
+                if any(type(n) is not int or n < 0 for n in numbers):
                     raise ValueError
                 ran, skipped, *bad = numbers
                 if any(bad) or code != 0:

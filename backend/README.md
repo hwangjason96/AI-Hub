@@ -49,7 +49,7 @@ The tests use a fake CLI inside the real sandbox, so they cost no tokens. Projec
 | `workflow.py` | The Barrack worker: one step per turn, pauses, decisions, recovery |
 | `agents.py` | Instructions for each Barrack step, and strict checks of every reply |
 | `gitwork.py` | Every Git operation on a project during a task |
-| `testbox.py`, `run_tests.py` | Runs a project's tests in a sandbox |
+| `testbox.py`, `run_tests.py` | Runs a project's tests in a sandbox. Project code waits at a gate until the limits are seen to work |
 | `providers.py` | Each CLI's flags, output format and error wording |
 | `sandbox.py` | The bubblewrap command line |
 
