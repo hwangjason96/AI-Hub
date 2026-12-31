@@ -14,7 +14,7 @@ from ai_hub import agents, gpu, training
 from ai_hub.config import Config
 from ai_hub.datasets import DataError
 from ai_hub.models import Models
-from ai_hub.store import Store
+from ai_hub.store import Rejected, Store
 from ai_hub.testbox import SandboxError
 from ai_hub.trainbox import Card, CheckBox, Result
 
@@ -115,9 +115,9 @@ class ModelsTest(unittest.IsolatedAsyncioTestCase):
             (p / "config.json").symlink_to("/etc/hostname")
 
         for number, (change, code) in enumerate((
-            (lambda p: (p / "m.safetensors").unlink(), "invalid_model"),
-            (lambda p: (p / "config.json").unlink(), "invalid_model"),
-            (lambda p: (p / "released.txt").unlink(), "invalid_model"),
+            (lambda p: (p / "m.safetensors").unlink(), "model_missing"),
+            (lambda p: (p / "config.json").unlink(), "model_missing"),
+            (lambda p: (p / "released.txt").unlink(), "model_missing"),
             (lambda p: (p / "released.txt").write_text("soon"), "invalid_model"),
             (lambda p: (p / "released.txt").write_text("2025-02-30"), "invalid_model"),
             (lambda p: (p / "released.txt").write_text("2999-01-01"), "invalid_model"),
@@ -133,6 +133,39 @@ class ModelsTest(unittest.IsolatedAsyncioTestCase):
                 await self.refused(code, f"M{number}")
         (self.models.root / "Linked").symlink_to(self.models.root / "M0")
         await self.refused("invalid_model", "Linked")
+
+    async def test_a_used_folder_that_no_longer_fits_was_changed(self):
+        path = base(self.models.root)
+        await self.models.pin("Tiny-1")
+        (path / "model.py").write_text("x")
+        await self.refused("model_changed")
+        (path / "model.py").unlink()
+        (path / "config.json").unlink()
+        await self.refused("model_changed")
+
+    async def test_two_first_uses_read_it_once(self):
+        base(self.models.root)
+        real, reads = Models._hash, []
+
+        def slow(models, *args):
+            reads.append(1)
+            time.sleep(0.2)
+            return real(models, *args)
+
+        with patch.object(Models, "_hash", slow):
+            one, two = await asyncio.gather(self.models.pin("Tiny-1"), self.models.pin("Tiny-1"))
+        self.assertEqual((one, reads), (two, [1]))
+
+    async def test_a_file_that_goes_while_it_is_read(self):
+        path = base(self.models.root)
+        real = Models._hash
+
+        def gone(models, *args):
+            (path / "m.safetensors").unlink()
+            return real(models, *args)
+
+        with patch.object(Models, "_hash", gone):
+            await self.refused("model_changed")
 
     async def test_what_the_writers_are_told(self):
         base(self.models.root)
@@ -170,8 +203,8 @@ class WatchTest(unittest.IsolatedAsyncioTestCase):
         await watch.start()
         return watch
 
-    def line(self, used=462, pids=()):
-        return {"free": 16311 - used, "used": used, "pids": list(pids)}
+    def line(self, used=462 << 20, pids=(), card="GPU-1"):
+        return {"card": card, "free": (16311 << 20) - used, "used": used, "pids": list(pids)}
 
     async def refused(self, code, *lines, **more):
         watch = await self.watching(*lines, **more)
@@ -181,28 +214,52 @@ class WatchTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_before_a_job(self):
         await self.refused("gpu_busy", (self.line(pids=[os.getpid()]), 0))
-        await self.refused("gpu_busy", (self.line(used=3000), 0))
+        await self.refused("gpu_busy", (self.line(used=3000 << 20), 0))
         await self.refused("gpu_unavailable", last="sys.exit(1)")
         with patch.object(gpu, "FIRST", 0.5):
             await self.refused("gpu_unavailable")
-        watch = await self.watching((self.line(pids=[2**22 + 1]), 0))  # already gone
+        watch = await self.watching((self.line(pids=[2**22 + 1]), 0))  # already ended
         await watch.free()
-        self.assertEqual(watch.idle, 462)
+        self.assertEqual((watch.idle, watch.peak_mib), (462 << 20, None))
 
     async def test_during_a_job(self):
         unit = Path("/proc/self/cgroup").read_text().strip().rsplit("/", 1)[1]
         me = os.getpid()
         watch = await self.watching(
-            (self.line(), 0.3), (self.line(462 + gpu.MEMORY, [me]), 0.5),
-            (self.line(463 + gpu.MEMORY, [me]), 0.5), (self.line(), 0), unit=unit,
+            (self.line(), 0.3), (self.line((462 << 20) + gpu.MEMORY, [me]), 0.5),
+            (self.line((462 << 20) + gpu.MEMORY + 1, [me]), 0.5), (self.line(), 0), unit=unit,
         )  # fmt: skip
         await watch.free()
         await watch.next(5)
         self.assertIsNone(watch.check())  # exactly the limit is allowed
         await watch.next(5)
         self.assertEqual(watch.check(), "resource_limit")
-        self.assertEqual(watch.own, {me})
+        self.assertEqual((watch.own, watch.peak_mib), ({me}, (14 << 10) + 1))
         await watch.left()
+
+    async def test_ended_processes_are_waited_for(self):
+        ended = 2**22 + 1  # never seen alive, as after a very short job
+        watch = await self.watching((self.line(), 0.2), (self.line(pids=[ended]), 0.4), (self.line(pids=[1]), 0))
+        await watch.free()
+        await watch.left()
+        self.assertEqual((watch.latest["pids"], watch.reason), ([1], None))
+
+    async def test_another_card_and_a_stuck_helper(self):
+        watch = await self.watching((self.line(), 0.2), (self.line(card="GPU-2"), 0))
+        await watch.free()
+        await watch.reader
+        for part in (lambda: asyncio.to_thread(watch.check), watch.left):
+            with self.assertRaises(DataError) as caught:
+                await part()
+            self.assertEqual(caught.exception.code, "gpu_unavailable")
+
+        async def never():
+            await asyncio.sleep(60)
+
+        with (patch.object(gpu, "LATE", 0.1), patch.object(watch.process, "wait", never),
+              self.assertLogs("ai_hub", "ERROR")):  # fmt: skip
+            async with asyncio.timeout(2):
+                await watch.close()
 
     async def test_someone_else_and_lost_readings(self):
         watch = await self.watching((self.line(), 0.2), (self.line(pids=[1]), 0))
@@ -214,6 +271,7 @@ class WatchTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(SandboxError):
                 watch.check()
             watch.own = {1}
+            watch.at = time.monotonic()
             with self.assertRaises(SandboxError):
                 await watch.left()
         watch = await self.watching((self.line(), 0), last="sys.exit(1)")
@@ -316,6 +374,17 @@ class RunTest(Card7, TrainingCase):
         self.assertEqual((doc["error"]["code"], doc["weights"]), ("model_changed", None))
         self.assertEqual(list((self.config.data / "weights").iterdir()), [])
 
+    async def test_a_changed_base_is_to_blame_for_the_failure_it_causes(self):
+        path = base(self.config.data / "models")
+
+        async def spoil(result):
+            (path / "m.safetensors").write_text("other")
+            result.code = "training_failed"
+
+        self.acts["train"] = spoil
+        doc = await self.until(await self.started(await self.ready(config=TUNED)), "failed")
+        self.assertEqual(doc["error"]["code"], "model_changed")
+
     async def test_a_busy_card_keeps_the_run_in_the_queue(self):
         self.taken = 10**9
         project_id = await self.ready(config=GPU)
@@ -409,6 +478,33 @@ class AutomateTest(Card7, AutoCase):
         await self.press(project_id, "resume")
         self.assertEqual((await self.cycles(project_id, 2))[1]["outcome"], "kept")
 
+    async def test_every_refusal_at_the_start_of_training_pauses(self):
+        project_id = await self.trainable(config=GPU)
+        for code in ("gpu_unavailable", "model_missing", "invalid_model", "model_changed"):
+            with patch.object(self.hub.training, "train", side_effect=Rejected(code)):
+                await (self.press(project_id, "resume") if self.hub.store.cycles.setting()["project_id"]
+                       else self.on(project_id))  # fmt: skip
+                found = await self.paused(project_id, code)
+            self.assertEqual(found["setting"]["pauses"][0]["message"], training.MESSAGES[code])
+
+    async def test_a_quota_pause_does_not_hold_up_a_busy_card_again(self):
+        project_id = await self.trainable(config=GPU)
+
+        async def taken(result):
+            self.acts["train"] = nothing
+            self.hub.automate.hold("weekly_cap", "gpt", None, "2999-01-01T00:00:00Z")
+            raise gpu.trouble("gpu_busy")
+
+        async def nothing(result):
+            pass
+
+        await self.on(project_id)
+        await self.cycles(project_id, 1)
+        self.acts["train"] = taken
+        _, second = await self.cycles(project_id, 2)
+        self.assertEqual(second["outcome"], "kept")
+        self.assertEqual(self.hub.store.cycles.setting()["pauses"][0]["code"], "weekly_cap")
+
     async def test_off_while_the_check_waits_for_the_card(self):
         project_id = await self.trainable(config=GPU)
         self.checks = ["gpu_busy"]
@@ -421,6 +517,9 @@ class AutomateTest(Card7, AutoCase):
         task = await self.task(found["cycles"][0]["task_id"])
         self.assertEqual((found["cycles"][0]["outcome"], task["status"], task["automatic"]),
                          ("handed_off", "paused", False))  # fmt: skip
+        checked = self.checked
+        await asyncio.sleep(0.5)
+        self.assertEqual(self.checked, checked)
 
 
 @unittest.skipIf(gpu.missing(Config(host="pi.example.ts.net", gpu_venv=VENV)), "no graphics card")
@@ -452,6 +551,15 @@ class RealCardTest(TrainBoxCase):
     async def card_is_free(self):
         await gpu.ready(self.config)
 
+    async def soon_free(self):
+        """Without the watch of a job nobody waits until the driver has let go."""
+        for _ in range(20):
+            try:
+                return await self.card_is_free()
+            except DataError:
+                await asyncio.sleep(0.2)
+        self.fail("not free")
+
     async def test_train_reload_and_score_on_the_card(self):
         model = base(self.home / "models")
         self.program("""
@@ -459,13 +567,14 @@ w = torch.zeros(1000, device=device, requires_grad=True)
 opt = torch.optim.SGD([w], 0.1)
 for step in range(1, 101):
     loss = ((w - 1) ** 2).sum(); opt.zero_grad(); loss.backward(); opt.step(); report(step, loss.item())
-print(device, sorted(os.listdir(base_model)), sorted(p for p in os.listdir('/dev') if 'nv' in p), os.listdir('/sys/module'))
+print(device, sorted(os.listdir(base_model)), sorted(p for p in os.listdir('/dev') if 'nv' in p), sorted(os.listdir('/sys/module')))
 try: open(base_model / 'config.json', 'a')
 except OSError as e: print('read-only', e.errno)
 print(open('/proc/self/oom_score_adj').read().strip(), os.path.exists('/home'), os.environ['HF_HUB_OFFLINE'])
 time.sleep(2.5)""")
         result = await self.on_card(card=Card(model))
         self.assertIsNone(result.code, result.output)
+        self.assertIn("['nvidia', 'nvidia_uvm']\n", result.output)
         for said in ("cuda:0 ['config.json', 'm.safetensors', 'released.txt'] ['nvidia-uvm', 'nvidia0', 'nvidiactl']",
                      "read-only 30", "1000 False 1"):  # fmt: skip
             self.assertIn(said, result.output)
@@ -482,12 +591,34 @@ time.sleep(2.5)""")
             ("w = torch.zeros(1 << 28, device=device); time.sleep(20)", "resource_limit"),
             ("w = torch.zeros(1, device=device); raise ValueError('mine')", "training_failed"),
         ):  # fmt: skip
-            with self.subTest(body), patch.object(gpu, "MEMORY", 1000 if "sleep" in body else gpu.MEMORY):
+            with self.subTest(body), patch.object(gpu, "MEMORY", 1000 << 20 if "sleep" in body else gpu.MEMORY):
                 self.program(body)
                 self.assertEqual((await self.on_card()).code, code)
         self.program("report(1, torch.ones(1, device=device).item()); w = 1; time.sleep(60)")
         self.assertIsNone((await self.on_card(CheckBox(self.config), call="check")).code)
         await self.card_is_free()
+
+    async def test_a_reading_just_before_the_first_loss_counts(self):
+        self.program("w = torch.zeros(1 << 28, device=device); time.sleep(1.2); report(1, 1.0); time.sleep(60)")
+        box = CheckBox(self.config)
+        box.interval = 50  # so that only the end of the job looks at the readings
+        with patch.object(gpu, "MEMORY", 500 << 20):
+            self.assertEqual((await self.on_card(box, call="check")).code, "resource_limit")
+
+    async def test_a_helper_that_ends_during_a_job(self):
+        self.program("print('kept', flush=True); report(1, 1.0); w = torch.zeros(9, device=device); time.sleep(60)")
+        real, results = gpu.Watch.free, []
+
+        async def free(watch):
+            await real(watch)
+            asyncio.get_running_loop().call_later(6, watch.process.kill)
+
+        given = Result()
+        with patch.object(gpu.Watch, "free", free), self.assertRaises(DataError) as caught:
+            await self.box.train(self.source, {"train": self.data["train"]}, {"seed": 1}, self.staging, given,
+                                 lambda *p: results.append(p), None, Card())  # fmt: skip
+        self.assertEqual((caught.exception.code, "kept" in given.output), ("gpu_unavailable", True))
+        await self.soon_free()
 
     async def test_a_failure_with_a_lost_card_is_not_the_projects(self):
         self.program("raise ValueError")
@@ -520,12 +651,7 @@ time.sleep(2.5)""")
             other.kill()
             other.wait()
             other.stdout.close()
-        for _ in range(20):
-            try:
-                return await self.card_is_free()
-            except DataError:
-                time.sleep(0.2)
-        self.fail("not free")
+        await self.soon_free()
 
 
 if __name__ == "__main__":

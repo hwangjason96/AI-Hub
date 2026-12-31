@@ -13,6 +13,7 @@ import math
 import os
 import shutil
 import tempfile
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -346,9 +347,11 @@ class Training:
             return failed("test_failed", "This change may not touch data, seed, device or base_model "
                           "in training.json.")  # fmt: skip
         while (result := await self._check_once(project_id, source, config)).code == "gpu_busy":
+            again = time.monotonic() + BUSY
+            while not self.store.cycles.setting()["stopping"] and time.monotonic() < again:
+                await asyncio.sleep(min(1, BUSY))
             if self.store.cycles.setting()["stopping"]:
                 raise gpu.trouble("gpu_busy")
-            await asyncio.sleep(BUSY)
         if not result.code:
             return None
         if result.code == "disk_full":  # not this change's fault
@@ -654,9 +657,9 @@ class Training:
             finally:
                 self._flush(run_id, result)
         self._fresh(run_id)
+        self._same_base(doc)  # first, because a changed base may be why the job failed
         if result.code:
             raise Failed(result.code)
-        self._same_base(doc)
         await self._thread(self._sync)  # the file's name must outlive a power cut too
         doc = self._fresh(run_id)
         doc["_publish"] = {"bytes": result.bytes, "sha256": result.sha256}
@@ -746,9 +749,9 @@ class Training:
                 self._same_base(doc)
                 await self.box.score(source, data, settings, eval_start, weights, result,
                                      self._card(doc["config"]))  # fmt: skip
+        self._same_base(doc)
         if result.code:
             raise Failed(result.code)
-        self._same_base(doc)
         return result
 
     async def _end_stop(self, run_id: str, target: str):

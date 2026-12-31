@@ -98,10 +98,13 @@ def compare(score: dict, before: float, after: float) -> str:
     return "worse" if delta < -margin else "better" if delta > margin else "within_margin"
 
 
+def wording(code: str) -> str:
+    return training.MESSAGES.get(code) or datasets.MESSAGES.get(code) or agents.MESSAGES[code]
+
+
 def explain(code: str) -> dict:
     """An error for cycle history and models. Fixed wording, so no file name or date gets there."""
-    text = training.MESSAGES.get(code) or datasets.MESSAGES.get(code) or agents.MESSAGES[code]
-    return {"code": code, "message": text.format(name="A model")}
+    return {"code": code, "message": wording(code).format(name="A model")}
 
 
 class Automate:
@@ -418,7 +421,7 @@ class Automate:
         if code in TIMED:
             check_at = reset_at if reset_at and until(reset_at) > 0 else moment(CHECK)
         if not message:
-            message = MESSAGES.get(code) or agents.MESSAGES[code]
+            message = MESSAGES.get(code) or wording(code)
             message = message.format(name=agents.NAMES.get(model))
         pause = {"code": code, "model": model, "message": message,
                  "reset_at": reset_at, "check_at": check_at}  # fmt: skip
@@ -568,7 +571,8 @@ class Automate:
             # Once merged, a change is trained, scored and perhaps undone even during a pause. That
             # takes no model call, and main is not left with an unscored version for days.
             again = await self._follow(cycle)
-            return await self._recheck() or again
+            waits = [wait for wait in (await self._recheck(), again) if wait]
+            return min(waits, default=None)
         if wait := await self._recheck():
             return wait
         if self.cycles.setting()["pauses"] or self.stopping():
@@ -735,7 +739,7 @@ class Automate:
         first = cycle["phase"] == "baseline"
         run = self.store.runs.load(cycle["run_id"])
         if not run:
-            if self.cycles.setting()["pauses"]:
+            if any(p["code"] not in TIMED for p in self.cycles.setting()["pauses"]):
                 return
             try:
                 await self.training.train(cycle["project_id"], cycle["run_id"], cycle["cycle_id"],

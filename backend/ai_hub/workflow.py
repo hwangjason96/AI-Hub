@@ -249,7 +249,8 @@ class Workflow:
             stop = self._reason(problem)
             held = self.tasks.load(task_id)
             if held["automatic"] and held["type"] != "return" and stop.code in HOLDS:
-                self.auto.hold(stop.code, None, stop.message)
+                if stop.code != "gpu_busy":  # only seen after Off, and nothing to resume
+                    self.auto.hold(stop.code, None, stop.message)
                 self._park(held, failure(stop.code, None, stop.message))
                 return
             log.error("task=%s step=%s failed: %s (%s)", task_id, doc["step"], stop.code,

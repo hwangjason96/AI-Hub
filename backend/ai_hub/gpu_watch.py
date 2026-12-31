@@ -1,6 +1,6 @@
 """Runs beside a GPU job, outside its sandbox: python -I -B gpu_watch.py [ONCE]
 
-Prints one JSON line a second: {"free": MiB, "used": MiB, "pids": [...]}. A process of its own, so that
+Prints one JSON line a second: {"card": its ID, "free": bytes, "used": bytes, "pids": [...]}. A process of its own, so that
 a driver that hangs cannot hang the hub. The library answers in a millisecond, nvidia-smi in two seconds.
 """
 
@@ -24,12 +24,15 @@ MANY = 256
 
 def read(nvml, card) -> dict:
     memory, count, clients = Memory(), ctypes.c_uint(MANY), (Client * MANY)()
+    name = ctypes.create_string_buffer(96)
+    if nvml.nvmlDeviceGetUUID(card, name, len(name)):
+        raise OSError("no card")
     if nvml.nvmlDeviceGetMemoryInfo(card, ctypes.byref(memory)):
         raise OSError("no memory reading")
     if nvml.nvmlDeviceGetComputeRunningProcesses_v3(card, ctypes.byref(count), clients):
         raise OSError("no list of processes")
     pids = sorted({clients[i].pid for i in range(count.value)})
-    return {"free": memory.free >> 20, "used": memory.used >> 20, "pids": pids}
+    return {"card": name.value.decode(), "free": memory.free, "used": memory.used, "pids": pids}
 
 
 def main():

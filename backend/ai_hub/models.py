@@ -4,6 +4,7 @@ A folder is hashed once, when it is first used, and must stay as it is from then
 compare only what the file system says about each file, because reading many gigabytes takes minutes.
 """
 
+import asyncio
 import hashlib
 import json
 import os
@@ -26,7 +27,7 @@ MAX_BYTES = 40 << 30
 RELEASED = "released.txt"
 CHUNK = 4 << 20
 MESSAGES = {
-    "model_missing": "The base model is not in the hub's models folder.",
+    "model_missing": "The base model or a file it needs is not in the hub's models folder.",
     "invalid_model": "The base model's folder cannot be used.",
     "model_changed": "The base model's files were changed after their first use.",
 }
@@ -35,6 +36,14 @@ TABLE = "CREATE TABLE IF NOT EXISTS models (name TEXT PRIMARY KEY, data TEXT NOT
 
 def bad(text: str) -> DataError:
     return DataError("invalid_model", f"{MESSAGES['invalid_model']} {text}")
+
+
+def missing(text: str = "") -> DataError:
+    return DataError("model_missing", f"{MESSAGES['model_missing']} {text}".strip())
+
+
+def changed() -> DataError:
+    return DataError("model_changed", MESSAGES["model_changed"])
 
 
 def stamp(found: os.stat_result) -> list[int]:
@@ -46,7 +55,7 @@ class Models:
         self.root = data / "models"
         self.root.mkdir(mode=0o700, exist_ok=True)
         self.store = store
-        self.busy = threading.Lock()  # one folder is hashed at a time
+        self.busy = asyncio.Lock()  # one folder is hashed at a time
         store.db.execute(TABLE)
 
     def path(self, name: str) -> Path:
@@ -67,19 +76,19 @@ class Models:
                 raise bad("It may hold only plain files that are not executable.")
             files[file] = stamp(found)
         if "config.json" not in files or not any(f.endswith(".safetensors") for f in files):
-            raise bad("It needs config.json and at least one .safetensors file.")
+            raise missing("It needs config.json and at least one .safetensors file.")
+        if RELEASED not in files:
+            raise missing("It needs released.txt with its release date as YYYY-MM-DD.")
         if len(files) > MAX_FILES or sum(s[2] for s in files.values()) > MAX_BYTES:
             raise bad("It holds over 64 files or 40 GiB.")
         own = os.fstat(here)
         return {"folder": [own.st_dev, own.st_ino], "files": files,
-                "released": self._released(files, here)}  # fmt: skip
+                "released": self._released(here)}  # fmt: skip
 
     @staticmethod
-    def _released(files: dict, here: int) -> str:
-        text = ""
-        if RELEASED in files:
-            with open(os.open(RELEASED, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=here), "rb") as file:
-                text = file.read(100).decode("ascii", "replace").strip()
+    def _released(here: int) -> str:
+        with open(os.open(RELEASED, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=here), "rb") as file:
+            text = file.read(100).decode("ascii", "replace").strip()
         try:
             if not re.fullmatch(r"\d{4}-\d\d-\d\d", text) or text > today():
                 raise ValueError
@@ -90,36 +99,49 @@ class Models:
 
     def look(self, name: str) -> tuple[dict, dict | None]:
         """(the folder as it is now, its saved entry). Refuses a folder that cannot be used."""
+        saved = self._saved(name)
         try:
             with folder(self.root) as root, folder(name, root) as here:
-                now = self._look(name, here)
+                try:
+                    now = self._look(name, here)
+                except (DataError, OSError):
+                    if saved:  # it could be used before
+                        raise changed() from None
+                    raise
         except FileNotFoundError:
-            raise DataError("model_missing", MESSAGES["model_missing"]) from None
+            raise missing() from None
         except OSError:
             raise bad("It cannot be read.") from None
-        saved = self._saved(name)
         if saved and any(saved[k] != now[k] for k in now):
-            raise DataError("model_changed", MESSAGES["model_changed"])
+            raise changed()
         return now, saved
 
     async def pin(self, name: str) -> dict:
         """The model's {name, id, released}. Reads all of it the first time."""
-        now, saved = self.look(name)
+        _, saved = self.look(name)
         if not saved:
-            saved = now | {"id": await in_thread(self._hash, name, now)}
-            if self.look(name)[0] != now:
-                raise DataError("model_changed", MESSAGES["model_changed"])
-            with self.store.db:
-                self.store.db.execute(
-                    "INSERT OR IGNORE INTO models VALUES (?, ?)", (name, json.dumps(saved))
-                )
+            async with self.busy:  # who waited here finds the entry of the one before
+                now, saved = self.look(name)
+                saved = saved or await self._register(name, now)
         return {"name": name, "id": saved["id"], "released": saved["released"]}
+
+    async def _register(self, name: str, now: dict) -> dict:
+        try:
+            saved = now | {"id": await in_thread(self._hash, name, now)}
+            same = self.look(name)[0] == now
+        except (OSError, DataError):
+            same = False
+        if not same:
+            raise changed()
+        with self.store.db:
+            self.store.db.execute("INSERT INTO models VALUES (?, ?)", (name, json.dumps(saved)))
+        return saved
 
     def verify(self, pinned: dict):
         """Raises if the folder is not the one a run was started with."""
         _, saved = self.look(pinned["name"])
         if not saved or saved["id"] != pinned["id"]:
-            raise DataError("model_changed", MESSAGES["model_changed"])
+            raise changed()
 
     def _hash(self, name: str, now: dict, stopping: threading.Event) -> str:
         total = hashlib.sha256()
@@ -127,7 +149,7 @@ class Models:
         def frame(size: int):
             total.update(size.to_bytes(8, "big"))
 
-        with self.busy, folder(self.root) as root, folder(name, root) as here:
+        with folder(self.root) as root, folder(name, root) as here:
             for file, (_, _, size, *_) in now["files"].items():
                 frame(len(file))
                 total.update(file.encode())

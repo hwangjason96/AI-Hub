@@ -302,13 +302,16 @@ class TrainBox(TestBox):
             os.close(release)
             unused = None if released else unit
             await uninterrupted(self._end_all(process, group, reading, stop_copy, proto, unused))
-            if watch:
-                await uninterrupted(watch.left())
-                result.peak_vram_mib = watch.peak
             # Before the gate opens, the output is the sandbox's own and may name private folders.
             if training and released:
                 output, result.truncated = reading["output"].result()
                 result.output = output.decode(errors="replace")
+            if watch:
+                try:
+                    await uninterrupted(watch.left())
+                finally:
+                    result.peak_vram_mib = watch.peak_mib if released else None
+        stopped = stopped or (watch and watch.reason)  # seen just before the end
         reading["lines"].result()
         if training:
             result.bytes, result.sha256 = reading["weights"].result()

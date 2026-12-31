@@ -2,17 +2,19 @@
 
 import asyncio
 import json
+import logging
 import time
 from pathlib import Path
 
 from .config import Config
 from .datasets import DataError
-from .testbox import SandboxError
+from .testbox import SandboxError, uninterrupted
 
+log = logging.getLogger("ai_hub")
 DEVICES = ("/dev/nvidia0", "/dev/nvidiactl", "/dev/nvidia-uvm")
 DRIVER = ("/sys/module/nvidia", "/sys/module/nvidia_uvm")  # without these CUDA finds no card
 SCRIPT = Path(__file__).with_name("gpu_watch.py")
-MEMORY = 14 << 10  # MiB of video memory for one job
+MEMORY = 14 << 30  # bytes of video memory for one job
 LATE = 5.0  # seconds without a reading until the job is stopped
 FIRST = 20.0  # seconds until the first reading, which starts the driver
 MESSAGES = {
@@ -52,7 +54,8 @@ class Watch:
         self.fresh = asyncio.Condition()
         self.latest, self.at, self.ended = {}, 0.0, False
         self.own: set[int] = set()
-        self.idle = self.peak = 0
+        self.card = self.idle = self.peak = None  # idle is set when the job may start
+        self.leaving, self.reason = False, None
 
     async def start(self, *args: str):
         self.process = await asyncio.create_subprocess_exec(
@@ -65,6 +68,11 @@ class Watch:
         try:
             while line := await self.process.stdout.readline():
                 reading = json.loads(line)
+                if self.card not in (None, reading["card"]):
+                    return  # another card than before: as good as none
+                self.card = reading["card"]
+                if self.idle is not None:
+                    self._take(reading)
                 async with self.fresh:
                     self.latest, self.at = reading, time.monotonic()
                     self.fresh.notify_all()
@@ -93,6 +101,17 @@ class Watch:
                 found = True
         return found
 
+    def _take(self, reading: dict):
+        """Every reading of a job counts, also one that comes just before it ends."""
+        self.peak = max(self.peak or 0, reading["used"] - self.idle)
+        foreign = self._foreign(reading)
+        if not self.leaving and not self.reason:
+            self.reason = "gpu_busy" if foreign else "resource_limit" if self.peak > MEMORY else None
+
+    @property
+    def peak_mib(self) -> int | None:
+        return None if self.peak is None else -(-self.peak >> 20)
+
     async def free(self):
         """Refuses unless a job can start on the card now."""
         reading = await self.next(FIRST)
@@ -108,28 +127,35 @@ class Watch:
             raise trouble("gpu_unavailable")
         if time.monotonic() - self.at > LATE:
             raise SandboxError("the graphics card cannot be watched")
-        self.peak = max(self.peak, self.latest["used"] - self.idle)
-        if self._foreign(self.latest):
-            return "gpu_busy"
-        return "resource_limit" if self.peak > MEMORY else None
+        return self.reason
 
     async def left(self):
         """Wait until nothing of the job is on the card."""
+        self.leaving = True  # who comes now is no trouble for this job
         deadline = time.monotonic() + 20
         while (seconds := deadline - time.monotonic()) > 0:
             reading = await self.next(min(LATE, seconds))
             if not reading:
                 break
-            self._foreign(reading)
-            if not self.own & set(reading["pids"]):
+            # A process that has ended but is still listed is taken for one of the job.
+            if all(belongs(pid, self.unit) is False and pid not in self.own for pid in reading["pids"]):
                 return
+        if self.ended:
+            raise trouble("gpu_unavailable")
         raise SandboxError("the graphics card was not released")
 
     async def close(self):
         if self.process:
-            if self.process.returncode is None:
+            try:
                 self.process.kill()
-            await self.process.wait()
+            except ProcessLookupError:
+                pass
+            try:
+                async with asyncio.timeout(LATE):
+                    await self.process.wait()
+            except TimeoutError:  # stuck in the driver, where not even a kill reaches it
+                log.error("the graphics card's helper does not end")
+                self.reader.cancel()
             await asyncio.gather(self.reader, return_exceptions=True)
 
 
@@ -142,5 +168,5 @@ async def ready(config: Config):
         await watch.start("once")
         await watch.free()
     finally:
-        await watch.close()
+        await uninterrupted(watch.close())
 
