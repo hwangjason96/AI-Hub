@@ -21,7 +21,7 @@ MESSAGES = {
 }
 ENVIRONMENT = {
     "CUDA_VISIBLE_DEVICES": "0", "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1",
-    "HF_HOME": "/tmp/hf", "TOKENIZERS_PARALLELISM": "false", "USE_HUB_KERNELS": "0",
+    "HF_HOME": "/tmp/hf", "TOKENIZERS_PARALLELISM": "false", "USE_HUB_KERNELS": "0", "TQDM_DISABLE": "1",
 }  # fmt: skip
 
 
