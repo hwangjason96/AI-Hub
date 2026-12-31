@@ -23,6 +23,29 @@ class TaskTests(BarrackPage):
         self.circles.first.click()
         expect(self.status).to_be_visible()
 
+    def track_reads(self):
+        self.page.evaluate("""() => {
+            const request = window.fetch
+            window.reads = []
+            window.fetch = (url, options) => {
+                reads.push(url)
+                return request(url, options)
+            }
+        }""")
+
+    def watch_reply(self, url):
+        # Run the marker in the next event loop turn, after the JSON, API and
+        # poll/send promise continuations have all run.
+        self.page.evaluate("""url => {
+            const parse = Response.prototype.json
+            window.processed = false
+            Response.prototype.json = async function() {
+                const body = await parse.call(this)
+                if (this.url === url) setTimeout(() => window.processed = true, 0)
+                return body
+            }
+        }""", url)
+
     def test_review_phone_and_stable_diff(self):
         self.page.set_viewport_size({"width": 320, "height": 700})
         literal = "<img src=x> https://example.org"
@@ -39,6 +62,12 @@ class TaskTests(BarrackPage):
                       dict(severity="blocking", layer="compute", path="model.py",
                            message=literal, fix="Check size")]))
         expect(self.buttons).to_have_text(["Fix findings", "Discard changes"])
+        expect(self.find("#taskError + #decisions + #pollStatus + #decisionStatus + #retryTask + #artifacts")).to_have_count(1)
+        self.assertTrue(self.buttons.evaluate_all("""buttons => buttons.every(button => {
+            const box = button.getBoundingClientRect()
+            return box.left >= 0 && box.right <= innerWidth &&
+                box.bottom <= document.querySelector('#artifacts').getBoundingClientRect().top
+        })"""))
         expect(self.input).to_be_disabled()
         expect(self.find("#modifyStatus")).to_contain_text("Finish")
         expect(self.find("#taskInfo")).to_contain_text("8 of 11")
@@ -214,8 +243,10 @@ class TaskTests(BarrackPage):
         }""")
         self.assert_no_poll()
         self.task.update(version=4, status="failed", actions=[])
-        with self.page.expect_response(self.path):
-            self.page.evaluate("hide(false)")
+        self.watch_reply(self.path)
+        self.page.evaluate("hide(false)")
+        self.page.wait_for_function("window.processed")
+        expect(self.status).to_contain_text("Running")
         self.find("#llm").click()
         self.assert_no_poll()
         self.page.route(self.path, lambda r: r.fulfill(status=403))
@@ -274,6 +305,8 @@ class TaskTests(BarrackPage):
         expect(self.input).to_have_value("Keep draft")
 
     def test_late_modify_receipt(self):
+        # No scheduled reads on the other tab. A misplaced receipt would poll it.
+        self.projects[1]["current_task"].update(status="merged", actions=[])
         held = []
         self.page.route(self.modify, lambda route: held.append(route))
         self.show("failed", [])
@@ -285,8 +318,167 @@ class TaskTests(BarrackPage):
         body = held[0].request.post_data_json
         self.task.update(task_id=body["task_id"], version=1, type="modify", text=body["prompt"],
                          status="queued", actions=["cancel"])
+        self.watch_reply(self.modify)
+        self.track_reads()
         held[0].fulfill(status=202, json={"task_id": body["task_id"], "version": 1})
-        expect(self.status).to_contain_text("Not started")
+        self.page.wait_for_function("window.processed")
+        self.assertEqual(self.page.evaluate("reads"), [])
+        expect(self.status).to_contain_text("Merged")
         self.circles.first.click()
         expect(self.status).to_contain_text("Modify · Queued")
         expect(self.input).to_have_value("")
+
+    def refresh_now(self):
+        self.page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+
+    def test_lost_decision_advances(self):
+        self.show("awaiting_approval", ["approve"], version=7)
+        self.page.route(self.path + "/actions", lambda r: r.abort())
+        self.buttons.click()
+        expect(self.find("#retryTask")).to_be_visible()
+        self.task.update(version=8, status="awaiting_review", actions=["merge"])
+        self.refresh_now()
+        expect(self.buttons).to_have_text(["Merge"])
+        expect(self.buttons).to_be_enabled()
+        expect(self.find("#retryTask")).to_be_hidden()
+        expect(self.find("#decisionStatus")).to_contain_text("Review")
+
+        self.buttons.click()
+        expect(self.find("#retryTask")).to_be_visible()
+        self.task.update(version=9, status="merged", actions=[])
+        self.refresh_now()
+        expect(self.status).to_contain_text("Merged")
+        expect(self.find("#decisionStatus")).to_be_empty()
+        self.input.fill("Next")
+        expect(self.find("#modify .send")).to_be_enabled()
+
+    def test_poll_overtakes_lost_decision(self):
+        held = []
+        self.show("awaiting_approval", ["approve"])
+        self.page.route(self.path + "/actions", lambda r: held.append(r))
+        with self.page.expect_request(self.path + "/actions"):
+            self.buttons.click()
+        self.task.update(version=2, status="awaiting_review", actions=["merge"])
+        self.refresh_now()
+        expect(self.buttons).to_have_text(["Merge"])
+        expect(self.buttons).to_be_disabled()
+        held[0].abort()
+        expect(self.buttons).to_be_enabled()
+        expect(self.find("#decisionStatus")).to_contain_text("Review")
+
+    def test_lost_decision_replaced_task(self):
+        self.show("awaiting_review", ["merge"], version=5)
+        self.page.route(self.path + "/actions", lambda r: r.abort())
+        self.buttons.click()
+        expect(self.find("#retryTask")).to_be_visible()
+        self.show("running", ["cancel"], task_id=str(uuid4()), version=1)
+        expect(self.buttons).to_have_text(["Cancel task"])
+        expect(self.buttons).to_be_enabled()
+        expect(self.find("#decisionStatus")).to_be_empty()
+
+    def lose_modify(self):
+        self.show("failed", [])
+
+        def lose(route):
+            self.posts.append(route.request.post_data_json)
+            route.abort()
+
+        self.page.route(self.modify, lose)
+        self.input.fill("Keep draft")
+        self.input.press("Enter")
+        expect(self.find("#retryModify")).to_be_visible()
+        expect(self.input).not_to_be_editable()
+
+    def test_lost_modify_accepted(self):
+        self.lose_modify()
+        self.task.update(task_id=self.posts[0]["task_id"], status="running", actions=["cancel"])
+        expect(self.status).to_contain_text("Running")
+        expect(self.input).to_have_value("")
+        expect(self.find("#modifyStatus")).not_to_contain_text("uncertain")
+        expect(self.find("#retryModify")).to_be_hidden()
+        expect(self.buttons).to_be_enabled()
+        self.assertEqual(len(self.posts), 1)
+
+    def test_lost_modify_preserves_changed_draft(self):
+        self.lose_modify()
+        # Simulate a restored form value while the request is held.
+        self.input.evaluate("""input => {
+            input.value = 'Restored'
+            input.dispatchEvent(new Event('input'))
+        }""")
+        self.show("merged", [], task_id=self.posts[0]["task_id"])
+        expect(self.input).to_have_value("Restored")
+        expect(self.find("#modify .send")).to_be_enabled()
+
+    def test_lost_modify_other_task(self):
+        self.lose_modify()
+        self.show("merged", [], task_id=str(uuid4()))
+        expect(self.input).to_have_value("Keep draft")
+        expect(self.find("#modify .send")).to_be_enabled()
+        expect(self.find("#editModify")).to_be_hidden()
+
+    def test_edit_uncertain_modify(self):
+        self.lose_modify()
+        with self.page.expect_request(self.modify.removesuffix("/tasks")):
+            self.find("#editModify").click()
+        expect(self.find("#modifyStatus")).to_contain_text("may already have been accepted")
+        expect(self.find("#retryModify")).to_be_hidden()
+        expect(self.find("#editModify")).to_be_hidden()
+        expect(self.input).to_be_editable()
+        expect(self.input).to_have_value("Keep draft")
+        self.input.fill("Revised")
+        expect(self.find("#modify .send")).to_be_enabled()
+        self.assertEqual(len(self.posts), 1)
+
+    def test_refresh_rejection_clears_receipt_floor(self):
+        self.show("failed", [])
+
+        def accepted(route):
+            task_id = route.request.post_data_json["task_id"]
+            self.page.route(ORIGIN + "/api/tasks/" + task_id, lambda r: r.fulfill(
+                status=404, json={"error": {"code": "not_found", "message": "Missing task"}}))
+            route.fulfill(status=202, json=dict(task_id=task_id, version=1))
+
+        self.page.route(self.modify, accepted)
+        self.input.fill("New task")
+        self.input.press("Enter")
+        expect(self.find("#pollStatus")).to_have_text("Missing task")
+        expect(self.find("#modifyStatus")).to_be_empty()
+        expect(self.input).to_be_editable()
+        # A lingering receipt floor would reject this project snapshot.
+        self.show("failed", [], version=2, calls=3)
+        expect(self.find("#taskInfo")).to_contain_text("3 of 11")
+
+    def test_project_refresh_rejection_clears_reload(self):
+        self.show("failed", [])
+        self.page.route(self.modify, lambda r: r.fulfill(status=409, json={
+            "error": {"code": "project_busy", "message": "Busy"}}), times=1)
+        self.page.route(self.modify.removesuffix("/tasks"), lambda r: r.fulfill(
+            status=404, json={"error": {"code": "not_found", "message": "Missing project"}}))
+        self.input.fill("Change")
+        self.input.press("Enter")
+        expect(self.find("#pollStatus")).to_have_text("Missing project")
+        expect(self.input).to_be_editable()
+        expect(self.find("#modify .send")).to_be_enabled()
+        self.track_reads()
+        self.refresh_now()
+        self.assertEqual(self.page.evaluate("reads"), [])
+
+    def test_late_receipt_after_newer_project_snapshot(self):
+        held = []
+        self.show("failed", [])
+        self.page.route(self.modify, lambda route: held.append(route))
+        self.input.fill("Sent")
+        with self.page.expect_request(self.modify):
+            self.input.press("Enter")
+        sent = held[0].request.post_data_json
+        self.show("merged", [], task_id=str(uuid4()))
+        expect(self.status).to_contain_text("Merged")
+        expect(self.input).not_to_be_editable()
+        expect(self.find("#modify .send")).to_be_disabled()
+        self.watch_reply(self.modify)
+        held[0].fulfill(status=202, json=dict(task_id=sent["task_id"], version=1))
+        self.page.wait_for_function("window.processed")
+        expect(self.input).to_have_value("")
+        expect(self.input).to_be_editable()
+        expect(self.status).to_contain_text("Merged")

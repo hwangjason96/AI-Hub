@@ -111,7 +111,7 @@ export function initTasks(api) {
     submit.disabled = locked || busy || long || !draft.trim()
     for (const button of $('#decisions').children) button.disabled = locked
     $('#retryTask').hidden = blocked || sending || !pending || modifying
-    $('#retryModify').hidden = blocked || sending || !pending || !modifying
+    $('#editModify').hidden = $('#retryModify').hidden = blocked || sending || !pending || !modifying
     const status = blocked ? '' : sending ? 'Sending…' : refreshing ? 'Refreshing task…' : message
     write('#decisionStatus', modifying ? '' : status)
     write('#modifyStatus', [modifying && status, busy ? 'Finish the current task before modifying this project.'
@@ -148,8 +148,17 @@ export function initTasks(api) {
     return current && !blocked && !document.hidden && !$('#barrack').hidden
   }
 
+  // Modify starts from a terminal task. Only a project read can reveal its successor.
+  function uncertainModify(state) {
+    return state.modifying && state.pending && !state.sending
+  }
+
+  function needsPoll() {
+    return current.refreshing || current.reloadProject || uncertainModify(current) || !terminal.has(current.task.status)
+  }
+
   function schedule(delay) {
-    if (visible() && (current.refreshing || !terminal.has(current.task.status)))
+    if (visible() && needsPoll())
       timer = setTimeout(() => poll(delay), delay)
   }
 
@@ -160,12 +169,13 @@ export function initTasks(api) {
     const read = controller = new AbortController()
     const timeout = setTimeout(() => read.abort(), 12000)
     try {
-      const task = state.reloadProject
+      const projectRead = state.reloadProject || uncertainModify(state)
+      const task = projectRead
         ? (await api('projects/' + state.id, read.signal)).current_task
         : await api('tasks/' + state.idToRead, read.signal)
       if (controller !== read || !visible()) return
       write('#pollStatus', '')
-      if (task.project_id === state.id && (state.reloadProject || task.task_id === state.idToRead)) {
+      if (task.project_id === state.id && (projectRead || task.task_id === state.idToRead)) {
         const refreshing = state.refreshing
         if (accept(state, task) && (refreshing || displayed !== state.task)) display(state.task)
       }
@@ -173,10 +183,26 @@ export function initTasks(api) {
     } catch (error) {
       if (controller !== read || !visible()) return
       write('#pollStatus', error.code ? error.message : 'Connection lost. Reconnecting…')
-      if (!error.code) schedule(Math.min(30000, delay * 2))
+      if (error.code) {
+        state.refreshing = state.reloadProject = false
+        state.floor = null
+        state.idToRead = state.task.task_id
+        controls()
+      } else schedule(Math.min(30000, delay * 2))
     } finally {
       clearTimeout(timeout)
     }
+  }
+
+  function reconcile(state) {
+    if (!state.pending || state.sending) return
+    const { original, body } = state.pending
+    const { task_id, version, actions } = state.task
+    const same = task_id === original
+    if (same && (state.modifying || version <= body.version)) return
+    state.pending = null
+    state.message = same && actions.length ? 'Task changed. Review the latest state and decide again.' : ''
+    if (task_id === body.task_id && state.draft === body.prompt) state.draft = ''
   }
 
   // A receipt can arrive before the corresponding snapshot, or after a newer poll.
@@ -186,6 +212,7 @@ export function initTasks(api) {
     if (state.floor && task.task_id !== state.floor.task_id && task.task_id === state.task.task_id) return false
     if (task.task_id === state.task?.task_id && task.version < state.task.version) return false
     if (task.task_id !== state.task?.task_id || task.version !== state.task.version) state.task = task
+    reconcile(state)
     state.idToRead = task.task_id
     state.floor = null
     state.refreshing = state.reloadProject = false
@@ -194,6 +221,10 @@ export function initTasks(api) {
 
   async function send(state, path, body) {
     if (blocked || state.sending) return
+    if (uncertainModify(state) || state.reloadProject) {
+      stop()
+      state.reloadProject = false
+    }
     state.sending = true
     state.modifying = 'prompt' in body
     // Save the task on screen as well as the request. A replay may refer
@@ -232,9 +263,12 @@ export function initTasks(api) {
       }
     } finally {
       state.sending = false
+      // A poll may have advanced the task while the POST was in flight.
+      reconcile(state)
       if (current === state) {
         controls()
         if (state.refreshing) poll()
+        else if (uncertainModify(state)) schedule(1000)
       }
     }
   }
@@ -260,6 +294,14 @@ export function initTasks(api) {
     send(current, path, body)
   }
 
+  $('#editModify').onclick = () => {
+    current.pending = null
+    current.message = 'The original request may already have been accepted. Check the current task before sending again.'
+    current.reloadProject = true
+    controls()
+    poll()
+  }
+
   function open(id, task) {
     current = projects.get(id) ?? { id, draft: '', message: '', sending: false }
     projects.set(id, current)
@@ -272,7 +314,7 @@ export function initTasks(api) {
 
   function resume() {
     stop()
-    if (visible() && (current.refreshing || !terminal.has(current.task.status))) poll()
+    if (visible() && needsPoll()) poll()
   }
   document.addEventListener('visibilitychange', resume)
   window.addEventListener('pageshow', event => { if (event.persisted) resume() })
