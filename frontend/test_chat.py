@@ -114,6 +114,59 @@ class ChatTests(unittest.TestCase):
         for model in MODELS:
             expect(self.find(f"#{model} .answered").last).to_have_text("cedar")
 
+    def test_busy_until_other_turn_finishes(self):
+        self.submit("First")
+        expect(self.find(".pending")).to_have_count(3)
+        for model in MODELS:
+            self.resolve(model)
+        expect(self.find(".answered")).to_have_count(3)
+        chat = next(iter(self.chats.values()))
+        chat["turns"].append(dict(turn_id=str(uuid4()), prompt="Other tab",
+            results={m: dict(status="pending") for m in MODELS}))
+        message = "Wait for this chat to finish."
+        self.page.route("**/api/turns", lambda route: route.fulfill(status=409,
+            json={"error": {"code": "chat_busy", "message": message}}), times=1)
+        self.submit("Follow-up")
+        expect(self.find(".pending")).to_have_count(3)
+        expect(self.find("#message")).to_have_text(message)
+        for model in MODELS:
+            self.resolve(model)
+        expect(self.find(".answered")).to_have_count(6)
+        expect(self.find("#message")).to_be_empty()
+        expect(self.input).to_have_value("Follow-up")
+        expect(self.find("#send")).to_be_enabled()
+
+    def test_recents_read_error(self):
+        self.submit("Open me")
+        expect(self.find(".pending")).to_have_count(3)
+        self.page.reload()
+        self.page.route("**/api/chats/*", lambda route: route.fulfill(status=404,
+            json={"error": {"code": "chat_not_found", "message": "Chat missing"}}), times=1)
+        self.find("#recents button").click()
+        expect(self.find(".idle")).to_have_text(["Chat missing"] * 3)
+        self.find("#recents button").click()
+        expect(self.find(".pending")).to_have_count(3)
+
+    def test_link_parentheses(self):
+        self.submit("Sources")
+        expect(self.find(".pending")).to_have_count(3)
+        url = "https://en.wikipedia.org/wiki/Mercury_(planet)"
+        answer = f"{url} (see {url})."
+        self.resolve("gemini", answer)
+        expect(self.find("#gemini a")).to_have_text([url, url])
+        for link in self.find("#gemini a").all():
+            expect(link).to_have_attribute("href", url)
+        expect(self.find("#gemini .answered")).to_have_text(answer)
+
+    def test_context_limit(self):
+        self.submit("Continue")
+        expect(self.find(".pending")).to_have_count(3)
+        message = "This chat is too long for GPT. Start a new chat."
+        turn = next(iter(self.chats.values()))["turns"][-1]
+        turn["results"]["gpt"] = dict(status="failed", code="context_limit",
+                                      message=message, reset_at=None)
+        expect(self.find("#gpt .failed")).to_have_text(message)
+
     def test_retry(self):
         self.fail = "lost"
         self.submit(" exact\n draft ")

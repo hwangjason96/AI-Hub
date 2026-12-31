@@ -56,7 +56,18 @@ const panels = models.map((name, index) => {
 function sources(node, text) {
   let start = 0
   for (const match of text.matchAll(/\bhttps?:\/\/[^\s<>"'\\]+/giu)) {
-    const raw = match[0].replace(/[.,!?;:]+$/, '').replace(/[)\]}]+$/, '')
+    let raw = match[0].replace(/[.,!?;:\]}]+$/, '')
+    if (raw.endsWith(')')) {
+      let balance = 0
+      for (const char of raw) {
+        if (char === '(') balance++
+        if (char === ')') balance--
+      }
+      while (balance < 0 && raw.endsWith(')')) {
+        raw = raw.slice(0, -1)
+        balance++
+      }
+    }
     let url
     try { url = new URL(raw) } catch { continue }
     if (!/^https?:\/\/[^/]/i.test(raw) || !url.hostname || url.username || url.password) continue
@@ -76,7 +87,6 @@ function answer(key, result) {
   if (result.status === 'failed') {
     node.append(result.message)
     if (result.reset_at) node.append('\nResets ' + new Date(result.reset_at).toLocaleString())
-    if (result.code === 'context_limit') node.append('\nUse New chat to continue.')
   }
   if (result.status === 'answered') {
     if (key === 'gemini') sources(node, result.text)

@@ -10,7 +10,7 @@ Done when one prompt gets three independent answers, each model remembers the fi
 - **Storage.** Serve only `frontend/public/`. The only hub storage outside the repo is `~/.local/share/ai-hub/` for SQLite and empty chat folders. Run every CLI call from an empty folder there. Keep credentials and raw diagnostics out of responses and logs. No API keys.
 - **Isolation.** Disable all tools in `claude`. Sandbox `codex` and official, unmodified `agy`, exposing only each CLI’s required runtime, login, isolated session and service access. Enforce restrictions in the sandbox even when a CLI lacks per-tool switches. Models cannot change files or access personal files or apps. Only Gemini may search the web. Disable user-global tools, MCP servers, plugins and memory for all three.
 - **Follow-ups.** Save each CLI’s native session ID per chat and model in SQLite. Resume that session across restarts. Prepend any prompts missing from it in order, then send the current prompt once. Never replay the transcript or share answers between models.
-- **Execution.** After committing a turn, run all three calls concurrently, once each. Use stdin for prompts where supported. On timeout kill the entire process tree for that call. Save each result immediately. On restart mark only pending results interrupted. Browser activity never cancels work.
+- **Execution.** After committing a turn, call all three models concurrently. Allow one retry per model only for a quick temporary error. Use stdin for prompts where supported. On timeout kill the entire process tree for that call. Save each result immediately. On restart mark only pending results interrupted. Browser activity never cancels work.
 
 ## 2. GPT builds the browser interface
 

@@ -32,7 +32,7 @@ function composer() {
   $('#retry').disabled = !!(sending || busy)
   $('#carry').hidden = !atLimit || blocked
   $('#message').textContent = blocked ? '' : sending ? 'Sending…'
-    : current.readError || current.error || (atLimit ? 'This chat is full.'
+    : current.readError || current.error?.message || (atLimit ? 'This chat is full.'
       : tooLong ? 'Shorten the prompt to 16,000 characters.' : '')
 }
 
@@ -153,6 +153,7 @@ function refreshChat() {
       $('#title').textContent = data.title
       chat.refreshing = false
       chat.readError = ''
+      if (chat.error?.code === 'chat_busy' && !pending(chat)) chat.error = null
       if (chat.retry && data.turns.some(turn => turn.turn_id === chat.retry.turn_id)) {
         acknowledge(chat, chat.retry)
       }
@@ -161,6 +162,7 @@ function refreshChat() {
       return pending(chat)
     }, message => {
       chat.readError = message
+      renderPanels(chat)
       composer()
     })
   }
@@ -170,13 +172,13 @@ function refreshChat() {
 function acknowledge(chat, request) {
   if (chat.draft === request.prompt) chat.draft = ''
   chat.retry = null
-  chat.error = ''
+  chat.error = null
 }
 
 async function send(chat, request) {
   if (blocked || chat.sending || pending(chat)) return
   chat.sending = true
-  chat.error = ''
+  chat.error = null
   composer()
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), 15000)
@@ -192,13 +194,13 @@ async function send(chat, request) {
     if (current === chat) refreshChat()
   } catch (error) {
     if (error.code) {
-      chat.error = error.message
+      chat.error = error
       chat.retry = null
       if (error.code === 'chat_full') chat.full = true
       if (current === chat && ['chat_busy', 'chat_full'].includes(error.code)) refreshChat()
     } else {
       chat.retry = request
-      chat.error = 'Delivery uncertain. Retry sends the original prompt.'
+      chat.error = { message: 'Delivery uncertain. Retry sends the original prompt.' }
     }
   } finally {
     clearTimeout(timeout)
@@ -210,7 +212,7 @@ async function send(chat, request) {
 
 input.oninput = () => {
   current.draft = input.value
-  if (!current.retry) current.error = ''
+  if (!current.retry) current.error = null
   composer()
 }
 input.onkeydown = event => {
