@@ -63,3 +63,26 @@ Use `{"error":{"code":"chat_busy","message":"Wait for this chat to finish."}}` w
 6. Missing chat on read or follow-up gives `404 chat_not_found`. For new turns check `409 chat_busy` before `409 chat_full` at 100 accepted turns. Keep full chats readable and offer New chat with the unsent draft.
 
 Unexpected hub failures return `500 internal_error`. Preserve the request for Retry if delivery is uncertain.
+
+# Stage 2 · Barrack projects
+
+Reuse Stage 1 access, JSON, ID and error conventions.
+
+| Request | Success |
+| --- | --- |
+| `GET /api/projects` | `200` with active summaries in name order under `projects`. Empty list is `{"projects":[]}`. |
+| `POST /api/projects` | `201` with the ready project. |
+| `GET /api/projects/{project_id}` | `200` with the active project. |
+| `POST /api/projects/{project_id}/archive` | Send `{}`. Return `200` with `{"archived":true}`, including repeats. Keep all files and records. |
+
+Create accepts exactly these fields.
+
+- `name` must fully match `[A-Za-z][A-Za-z0-9_-]{0,63}`.
+- `goal` is a nonblank string.
+- `score` contains `metric` (nonblank string), `direction` (`higher` or `lower`) and `margin` (finite number ≥ 0 in metric units).
+
+A summary has `project_id`, `name`, `letter` (uppercase first letter) and `color` (server-assigned `#RRGGBB`). Names are unique ignoring case. Letter/color pairs are unique. Both reservations survive archiving.
+
+A full project adds `goal`, `score` and `current_task` with `type` set to `build`, `text` equal to the goal and `status` set to `not_started`. Empty panels need no data.
+
+Invalid input gives `400 invalid_request`. Unknown IDs and reads of archived projects give `404 project_not_found`. Duplicate names or occupied paths give `409 name_taken`. Only an identical create may resume a pending project. Repo failure gives `500 repo_creation_failed`. Keep unfinished projects hidden. If a reply is lost, refresh the list before retrying.
