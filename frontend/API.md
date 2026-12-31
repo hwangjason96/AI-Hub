@@ -691,3 +691,67 @@ First match, serialized. Default 409.
 Top-right Automate shows off/on/paused/stopping, disabled without selection. Show other owner with Open project, reason, step, next start, blocker, pauses, usage and resets. Follow actions. Show cycles with comparisons, errors, tags and task/run links, older pages, versions and session offers/reports. Confirm return showing both commits and new commit effect.
 
 Refresh on selection, visibility, module return and acceptance. Poll visible active work including stopping, return and reports every 2s, otherwise or on error every 30s. For hourly/reset waits use 30s and deadline from server_at. Follow new IDs with existing polls. Ignore stale selections, responses and versions below receipts. Refresh conflicts, preserve uncertain requests for exact Retry. Keep Stage 1 403 handling and Stage 5 accessible phone layout.
+
+# Stage 7 · GPU training
+
+Extend Stages 5–6. Keep routes, requests, replay and polling.
+
+## Project files
+
+Keep Stage 5 `training.json` (CPU, no base) and limits or add exactly both fields.
+
+```json
+{"data":"synthetic","settings":{"seed":42},"device":"cuda","base_model":"Qwen3-8B-4bit"}
+```
+
+`device` is `cpu` or `cuda`. `base_model` is null for standalone training (required for CPU) or a case-sensitive name matching `[A-Za-z0-9][A-Za-z0-9._-]{0,63}` in full. Other forms give `invalid_training_config`. Change via Modify and merge.
+
+CPU calls unchanged. CUDA adds keywords `device="cuda:0"` and `base_model=Path("/model")` or `None` to both `train(settings, data, report, weights)` and `score(settings, data, weights, eval_start)`. Seed CUDA. Put network and batches there. Report real losses after updates. Score there in inference mode.
+
+Load local safetensors and tokenizer with `local_files_only=True`, `trust_remote_code=False`. Use stored quantization or 4-bit NF4. Use `device_map={"": device}`, never auto. Freeze the base. Call `model.train()` to activate gradient checkpointing. Pin adapter and quantization settings in code. Save only adapter tensors and fitted state in Stage 5 weights. Rebuild base and adapters for each score, load state on CPU with `weights_only=True` and apply before evaluation. Never merge or export the base.
+
+## Local bases
+
+Jason supplies immutable versions under `<data>/models/<name>/`. Keep referenced versions. No downloads, uploads or installs. Require `config.json`, at least one .safetensors and `released.txt` (public release YYYY-MM-DD through today). Allow only suffixes .safetensors, .json, .txt, .jinja, .md, .model, .tiktoken or exact LICENSE, .gitattributes. At most 64 files and 40 GiB total. Flat regular single-link files, plain ASCII basenames, no execute bits or symlinks anywhere. Open relative to verified directory descriptors.
+
+Pin date, folder device/inode, listing and file stamps (device, inode, size, ns mtime and ctime) at Train acceptance. Serialize registration per name. On first use before execution hash all files including released.txt in name order with Stage 5 length framing and SHA-256 in a thread. Verify pins before and after hashing. Store one SQLite row per name with digest, date, folder identity and stamps. Pin digest to run. Check registration on reuse and pins around every phase, check, recovery and Final. Never replace pins or rehash unchanged inputs. Discard affected results on change.
+
+For dated bases require `released < validation_start` during preparation, Automate preflight and training checks. Keep split details out of check inputs and errors.
+
+## GPU safety
+
+Keep Stage 5 isolation, FIFO, times and limits except GPU summed PSS 8 GiB and VRAM 14 GiB above prelaunch idle (context and caches included). Share Training.lock through cleanup with checks. Trusted launcher raises its own OOM score.
+
+GPU only, bind read-only `<data>/gpu-venv` at /opt/venv, selected base at /model, required driver libraries and only /sys/module/nvidia and /sys/module/nvidia_uvm from sysfs. Device-bind only nvidia0, nvidiactl and nvidia-uvm under /dev before remounting it read-only. Set CUDA_VISIBLE_DEVICES=0, HF_HUB_OFFLINE=1, TRANSFORMERS_OFFLINE=1, HF_HOME=/tmp/hf, TOKENIZERS_PARALLELISM=false and USE_HUB_KERNELS=0. Keep caches in scratch.
+
+Use a trusted per-job NVML helper process outside the hub. Require bounded readings of GPU 0 identity, used/free memory and compute PIDs before launch, every second and through cleanup. Foreign means a live compute PID never in this scope. Check devices and environment again, require no foreign client and ≥14 GiB free. Never fall back to CPU. Probe CUDA in a trusted sandbox only after abnormal exit.
+
+Kill and reap the owned scope on every exit. Allow 20 s for all its GPU clients to disappear. Sweep train and check scopes before recovery. No idle-memory cleanup test or persistent block. Never reset the card or signal foreign clients.
+
+## Errors and waiting
+
+Reads, ready and On eligibility use the merged contract without probing. GPU Train and Final POST then check only registered or registrable local base, devices and gpu-venv Python (409 below). No hashing, split scan or contention check at POST.
+
+- `model_missing` absent base or required files, `invalid_model` unsafe or unsuitable base including bad dates, `model_changed` mismatch with an existing pin.
+- `gpu_unavailable` missing devices, environment, driver, lost GPU or failed CUDA probe.
+- `gpu_busy` foreign client or insufficient free VRAM at dispatch. Stay `queued` without error, retry every 30 s. Automate waits likewise at the saved step. A foreign client during execution stops the job with this code.
+- `sandbox_error` isolation, monitoring (including missed reading) or cleanup failure.
+- `resource_limit` either sampled memory strictly over limit or uncaught CUDA OOM.
+
+After acceptance failures give `failed` with safe {code,message} in `error` or `final.error`. Stop wins, then detected infrastructure faults, then Stage 5 precedence. Automate waits 30 s before retrying interrupted busy work without undo (new run ID for training).
+
+## Automate and tests
+
+Check before cycle calls. Add gpu_unavailable, model_missing, invalid_model, model_changed in that order after sandbox_error in setting.pauses. Hold for Resume even at baseline, minor retest or post-merge, without fixes or undo. Keep baseline_failed for project baseline failure.
+
+Include device and base digest or null in current and saved comparison IDs. Rebaseline on change. Forbid automatic device or base name changes and pin the cycle base. Name device and base for each score told to models.
+
+Test both calls and reload in CPU test-venv with lazy GPU imports and tiny substitutes. Then check real train on selected device and training partition only. Five minutes from gate release includes loading. Stop at first valid loss, publish nothing. Limits and monitor failures override loss.
+
+Tell Stage 5 agents both contracts, versions in both venvs, bases, dates, quantization and limits. Require small batches, bounded sequences, model.train(), offline reload tests and audit of device use, updates, state and leakage.
+
+## Runs and screen
+
+Require device (cpu or cuda) and base_model (name or null) on summaries and snapshots and for current main at list root (both null if unavailable). Snapshots add model_id (64 lowercase SHA-256 hex digits), released (YYYY-MM-DD) and peak_vram_mib (highest sampled increase rounded up across training and validation only). Null until known or inapplicable. Old runs use CPU and nulls. Advance versions on visible changes.
+
+Show device and base beside Train, active work and Past runs. Show digest, date, sampled peak and limits in details. Label adapter weights. In dated base details and Final confirmation warn that release cannot establish training provenance. Check prediction horizons and retain prior_finals and final-month warnings. Always allow eligible Stop.

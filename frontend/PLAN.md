@@ -1,37 +1,27 @@
-# Stage 6 · Automate
+# Stage 7 · GPU training
 
-[Scope](../SPEC.md#automate) · [Automate API](API.md#stage-6--automate)
+[Scope](../SPEC.md#build-order) · [GPU training API](API.md#stage-7--gpu-training)
 
-Done when three hourly cycles run with the page closed, the loop resumes after a Pi restart and a simulated token limit, the 80% cap pauses it, a worse validation score undoes a merge and Off offers the analysis.
+The RTX 5060 Ti passed the Pi gate. Done when a merged network trains and scores on CUDA, Qwen3-8B fine-tunes offline and scores from a reloaded adapter, and CPU runs and Automate still pass.
 
-## 1. Put the clock on the Pi
+## 1. Select and pin
 
-Claude adds a coordinator beside the two workers. Save the owner, sessions, deadlines, usage and cycle decisions in SQLite. Save IDs before dispatch. Finish all sandbox sweeps and recovery before starting any worker.
+Claude extends the merged training contract and both entry points. Keep old CPU projects valid. Jason supplies versioned local bases with release dates. Register once by content, reject changes and keep old bases for Final. Require release before dated validation.
 
-Reserve one trainable, idle project. Wait for both queues and workers to clear before preflight. Start at most once an hour from the last actual start, even across Off and On. Skip missed hours.
+## 2. Run in isolation
 
-## 2. Establish the score
+Keep one FIFO worker and share its lock with checks through cleanup. Give only GPU jobs the measured device mounts, gpu-venv and selected read-only base. Wait on contention. Enforce 8 GiB summed PSS and 14 GiB above idle on the card. Stop on lost monitoring. Reap only owned processes. Keep Stage 5 publication and recovery.
 
-Match today’s inputs, score definition and main Git tree to the latest accepted validation. If missing, spend this cycle training main without usage checks or model calls. Pause on failure. Allowlist inputs to history, instructions and reports. Keep Final manual and its data and results out of the loop.
+## 3. Keep scores comparable
 
-## 3. Automate the existing workflow
+Keep project tests on CPU. Check the real candidate through one update on its device and training partition. Pin the base throughout each cycle. Rebaseline after manual device or base changes. Pause on equipment or model faults. Keep Final manual.
 
-Give GPT the goal, last result, outstanding bugs and surviving Gemini edits to review first. Ask for one change, risks and remedies. Give each required turn one complete instruction. Keep Stage 4 skips, fallback, votes, independent fallback audit and budgets.
+Update model instructions and document setup, model preparation, limits and recovery.
 
-Approve automatically. Test the candidate and require a first training loss within five minutes in isolation. Send only blockers to their owners for up to two fix rounds. Retest Gemini’s optional minor edit the same way. Drop a failed edit and carry the finding forward. Merge eligible work or discard.
+## 4. Show and verify
 
-Train the tagged merge. Keep changed inputs and scores within margin or better. Undo regressions and project failures in training or validation. Log why. Pause after three consecutive failures. Use a return task for undo and manual Return to version. Restore the earlier tree in a new tagged commit.
+GPT shows device and base in Training results and Past runs, identity and memory in details. Check Stop and Final warnings on phones.
 
-## 4. Respect limits and Off
+Run CPU regressions. Use fake readings and temporary bases for isolation, contention, dates, swaps, limits, monitor loss, recovery, adapter reload, checks, pause versus undo and Final leakage. Add a CUDA sandbox smoke test that skips without hardware.
 
-Check all accounts before model work and after calls. Count Claude probes separately. Keep paid extras disabled. Pause the chain at a cap or limit, unknown usage, overage or sign-in. Release the task slot while paused. Resume at the saved step.
-
-Off finishes the step, cancels unstarted work and leaves unfinished tasks for the user. Finish any merge, undo or running training. Keep the run without undo. Save elapsed time and offer one GPT report.
-
-## 5. Show and verify
-
-GPT wires the top-right button, state, usage, cycles, versions and analysis into Barrack. Follow new tasks and runs. Keep Stop reachable on phones.
-
-Use fake time, CLIs and quotas, temporary repos and tiny CPU jobs. Cover queues, restart at dispatch and Git moves, replay, Off in every phase, rollover, both score directions, exact margins, failed checks, minor edits and repeated failures. Check final-data sentinels against prompts, history and reports.
-
-Claude shows Pi usage readings, a real tagged cycle, restart, report, call counts and test results. Demonstrate limits and undo deterministically. Gemini audits before Jason reviews. GPU training stays in Stage 7.
+Claude demonstrates both merged projects on the Pi. Run the 3.16M transformer at 64 × 64 and Qwen3-8B-4bit with short sequences and LoRA. Record first loss time, steps, elapsed time, validation after reload, peak RAM and VRAM, weight size and digest. Show automatic checks, manual Final on dated fixtures, Stop and restart with no leftover GPU clients or allocations. Gemini audits the diff and results before Jason reviews.
