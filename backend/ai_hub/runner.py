@@ -6,8 +6,10 @@ import logging
 import os
 import shutil
 import signal
+import tempfile
 import time
 import uuid
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -45,6 +47,8 @@ class Runner:
             if folder.name in MODELS:
                 session = self.store.session(folder.parent.name, folder.name)
                 self._prune(folder, session["rev"] if session else None)
+        for folder in self.config.data.glob("scratch-*"):
+            shutil.rmtree(folder, ignore_errors=True)
 
     def start(self, chat_id: str, turn_id: str):
         for model in MODELS:
@@ -75,15 +79,17 @@ class Runner:
                     # one leaves no trace and its prompt is still known to be missing.
                     rev = uuid.uuid4().hex
                     state = await asyncio.to_thread(self._copy_state, folder, session, rev)
+                    began = time.monotonic()
                     outcome = await self._call(
                         chat_id, model, state, session and session["session_id"], prompt
                     )
-                    if not (outcome.temporary and attempts == 1):
+                    quick = time.monotonic() - began <= self.config.quick
+                    if not (outcome.temporary and quick and attempts == 1):
                         break
                     log.info("%s: temporary error (%s), retrying", model, outcome.code)
                     await asyncio.sleep(self.config.retry_delay)
                 if outcome.code == "limit_reached" and not outcome.reset_at:
-                    outcome.reset_at = await self._reset_time(chat_id, model, state)
+                    outcome.reset_at = await self._reset_time(model)
         except TimeoutError:
             outcome = Outcome(code="timeout")
         except asyncio.CancelledError:
@@ -124,10 +130,19 @@ class Runner:
                 if rev.name != keep:
                     shutil.rmtree(rev, ignore_errors=True)
 
-    def command(self, chat_id: str, model: str, state: Path, args: list[str]) -> list[str]:
+    @contextmanager
+    def _scratch(self):
+        """A private home and an empty working folder for a CLI call outside any chat."""
+        with tempfile.TemporaryDirectory(
+            dir=self.config.data, prefix="scratch-", ignore_cleanup_errors=True
+        ) as folder:
+            state, cwd = Path(folder, "home"), Path(folder, "cwd")
+            state.mkdir()
+            cwd.mkdir()
+            yield state, cwd
+
+    def command(self, cwd: Path, model: str, state: Path, args: list[str]) -> list[str]:
         provider = PROVIDERS[model]
-        cwd = self.chats / chat_id / "cwd"
-        cwd.mkdir(parents=True, exist_ok=True)
         return wrap(
             self.config.bwrap,
             home=self.config.home,
@@ -140,11 +155,15 @@ class Runner:
         )
 
     async def _call(self, chat_id, model, state, session_id, prompt) -> Outcome:
+        provider = PROVIDERS[model]
+        if not all(login.exists() for login in provider.logins(self.config.home)):
+            return Outcome(code="sign_in_required")
         if model == "gpt":
             await self._refresh_catalogue()
-        provider = PROVIDERS[model]
+        cwd = self.chats / chat_id / "cwd"
+        cwd.mkdir(parents=True, exist_ok=True)
         args = provider.args(session_id, self.config.models.get(model))
-        out, err = await self._exec(self.command(chat_id, model, state, args), prompt)
+        out, err = await self._exec(self.command(cwd, model, state, args), prompt)
         return provider.parse(out, err)
 
     async def _exec(self, command: list[str], text: str = "") -> tuple[str, str]:
@@ -179,8 +198,11 @@ class Runner:
             if path.exists() and time.time() - path.stat().st_mtime < CATALOGUE_MAX_AGE:
                 return
             try:
-                async with asyncio.timeout(30):
-                    out, _ = await self._exec([self.config.binaries["gpt"], "debug", "models"])
+                with self._scratch() as (state, cwd):
+                    async with asyncio.timeout(30):
+                        out, _ = await self._exec(
+                            self.command(cwd, "gpt", state, ["debug", "models"])
+                        )
                 trimmed = Codex.trim_catalogue(out)
             except (OSError, TimeoutError, ValueError, KeyError, TypeError):
                 if not path.exists():
@@ -191,23 +213,25 @@ class Runner:
             temporary.write_text(trimmed)
             temporary.replace(path)
 
-    async def _reset_time(self, chat_id: str, model: str, state: Path) -> str | None:
+    async def _reset_time(self, model: str) -> str | None:
         """Ask the CLI when a limit resets. Free of model calls, and best effort."""
         try:
-            async with asyncio.timeout(20):
-                if model == "gemini":
-                    command = self.command(chat_id, model, state, ["usage", "--json"])
-                    out, _ = await self._exec(command)
-                    return agy_reset(json.loads(out))
-                if model == "gpt":
-                    return codex_reset(await self._codex_limits())
+            with self._scratch() as (state, cwd):
+                async with asyncio.timeout(20):
+                    if model == "gemini":
+                        command = self.command(cwd, model, state, ["usage", "--json"])
+                        out, _ = await self._exec(command)
+                        return agy_reset(json.loads(out))
+                    if model == "gpt":
+                        command = self.command(cwd, model, state, ["app-server"])
+                        return codex_reset(await self._codex_limits(command))
         except Exception as error:
             log.warning("%s: no reset time (%s)", model, type(error).__name__)
         return None
 
-    async def _codex_limits(self) -> dict:
+    async def _codex_limits(self, command: list[str]) -> dict:
         process = await asyncio.create_subprocess_exec(
-            self.config.binaries["gpt"], "app-server",
+            *command,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL, env=self._env(), start_new_session=True,
         )  # fmt: skip

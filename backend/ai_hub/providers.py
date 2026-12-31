@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from .sandbox import login_mounts
+from .sandbox import login_folder, login_mounts
 
 NAMES = {"claude": "Claude", "gpt": "GPT", "gemini": "Gemini"}
 
@@ -58,10 +58,12 @@ ERRORS = [
      r"|prompt_too_long|input token count|maximum context"),
     ("limit_reached", False, r"hit your .{0,30}limit|usage limit|limit reached|quota"
      r"|out of (credits|usage)|usage_limit_reached|usage not included"),
-    ("limit_reached", True, r"\b429\b|too many requests|rate.?limit|resource_exhausted"),
-    ("model_error", True, r"\b(404|408|409|500|502|503|504|529)\b|overloaded|unavailable"
+    ("limit_reached", False, r"\b429\b|too many requests|rate.?limit|resource_exhausted"),
+    ("timeout", False, r"\b(408|504)\b|timed? ?-?out|deadline.?exceeded"),
+    # Connection and server errors, the only ones worth a retry.
+    ("model_error", True, r"\b(404|500|502|503|529)\b|overloaded|unavailable"
      r"|at capacity|no capacity|internal (server )?error|stream disconnected"
-     r"|connection (error|reset|refused|closed)|timed? ?out|network|temporar|try again"
+     r"|connection (error|reset|refused|closed)|network|name resolution"
      r"|error sending request|unexpected eof|dns"),
 ]  # fmt: skip
 
@@ -94,14 +96,34 @@ def finish(text, session_id: str, tools=()) -> Outcome:
     return Outcome(text=text, session_id=session_id, tools=tuple(tools))
 
 
+def adopt_sessions(state: Path, folder: str):
+    """Make a CLI's private folder, moving in sessions saved by the first version."""
+    target = state / folder
+    target.mkdir(parents=True, exist_ok=True)
+    old = state / ".sessions"
+    if old.is_dir():
+        target.rmdir()  # only ever empty here
+        old.rename(target)
+
+
 class Claude:
     model = "claude"
 
     def env(self, home: Path) -> dict[str, str]:
-        return {"DISABLE_AUTOUPDATER": "1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
+        return {
+            "DISABLE_AUTOUPDATER": "1",
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+            # Only the login is read and written here. The rest stays in ~/.claude.
+            "CLAUDE_SECURESTORAGE_CONFIG_DIR": str(login_folder(home, "claude")),
+        }
+
+    def logins(self, home: Path) -> list[Path]:
+        return [home / ".claude/.credentials.json"]
 
     def mounts(self, home: Path, state: Path, data: Path) -> list[str]:
-        return login_mounts(home / ".claude", {".credentials.json"}, "projects", state)
+        adopt_sessions(state, ".claude/projects")
+        inside = login_folder(home, "claude")
+        return login_mounts(home / ".claude", {".credentials.json"}, inside)
 
     def args(self, session_id: str | None, chosen: str | None) -> list[str]:
         system = INSTRUCTIONS.format(name="Claude", tools=NO_TOOLS)
@@ -166,13 +188,25 @@ class Codex:
     def env(self, home: Path) -> dict[str, str]:
         return {"CODEX_SQLITE_HOME": str(home / ".sqlite")}
 
+    def logins(self, home: Path) -> list[Path]:
+        return [home / ".codex/auth.json"]
+
     def mounts(self, home: Path, state: Path, data: Path) -> list[str]:
+        adopt_sessions(state, ".codex/sessions")
         (state / ".sqlite").mkdir(exist_ok=True)
+        # codex follows these links when it locks and replaces its login, so a refresh
+        # reaches the real folder and everything else stays in this private one.
+        inside = login_folder(home, "codex")
+        for name in ("auth.json", "auth.lock"):
+            link = state / ".codex" / name
+            link.unlink(missing_ok=True)
+            link.symlink_to(inside / name)
         instructions = state / ".instructions.md"
         instructions.write_text(INSTRUCTIONS.format(name="GPT", tools=NO_TOOLS))
         return [
-            *login_mounts(home / ".codex", {"auth.json", "installation_id"}, "sessions", state),
-            "--ro-bind", str(data / "codex-models.json"), "/opt/codex-models.json",
+            *login_mounts(home / ".codex", {"auth.json"}, inside),
+            # Missing only while the list itself is being fetched.
+            "--ro-bind-try", str(data / "codex-models.json"), "/opt/codex-models.json",
             "--ro-bind", str(instructions), "/opt/instructions.md",
         ]  # fmt: skip
 
@@ -233,6 +267,9 @@ class Agy:
     def env(self, home: Path) -> dict[str, str]:
         return {}
 
+    def logins(self, home: Path) -> list[Path]:
+        return [home / ".gemini/antigravity-cli" / name for name in self.login]
+
     def mounts(self, home: Path, state: Path, data: Path) -> list[str]:
         agents = state / ".gemini/config/agents"
         agents.mkdir(parents=True, exist_ok=True)
@@ -246,10 +283,9 @@ class Agy:
         (state / ".gemini/config/config.json").write_text(
             '{"plugins": {"swarm": {"enabled": false}}}'
         )
-        folder = home / ".gemini/antigravity-cli"
         (state / ".gemini/antigravity-cli").mkdir(exist_ok=True)
         # Google logins are not replaced on refresh, so read-only is safe here.
-        return [x for f in self.login for x in ("--ro-bind", str(folder / f), str(folder / f))]
+        return [x for f in self.logins(home) for x in ("--ro-bind", str(f), str(f))]
 
     def args(self, session_id: str | None, chosen: str | None) -> list[str]:
         args = ["--output-format", "stream-json", "--agent", "hub-chat",

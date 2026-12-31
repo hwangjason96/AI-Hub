@@ -15,17 +15,37 @@ import uuid
 from pathlib import Path
 
 args, home = sys.argv[1:], Path.home()
+
+
+def look() -> dict:
+    """What this process can see: seeded files by content, and its working folder."""
+    seen = []
+    for folder, _, names in os.walk(home):
+        for name in names:
+            path = Path(folder, name)
+            try:
+                text = path.read_text()
+            except (OSError, ValueError):
+                continue
+            if text in ("private", "outside", "refreshed") or text.endswith("-login"):
+                seen.append(str(path.relative_to(home)))
+    return {"files": sorted(seen), "cwd": os.getcwd(), "ls": os.listdir("."),
+            "junk": sorted(p.read_text() for p in home.glob(".*/junk"))}  # fmt: skip
+
+
 who = "claude" if "-p" in args else "gpt" if "exec" in args or "debug" in args else "gemini"
 if "app-server" in args:
     who = "gpt"
     for line in sys.stdin:
         request = json.loads(line)
         if "id" in request:
-            limits = {"primary": {"usedPercent": 100, "resetsAt": 1800000000}, "secondary": None}
+            limits = {"primary": {"usedPercent": 100, "resetsAt": 1800000000}, "secondary": None,
+                      "look": look()}
             print(json.dumps({"id": request["id"], "result": {"rateLimits": limits}}), flush=True)
     sys.exit()
 if args[:2] == ["debug", "models"]:
-    print(json.dumps({"models": [{"slug": "m", "apply_patch_tool_type": "freeform"}]}))
+    print(json.dumps({"models": [{"slug": "m", "apply_patch_tool_type": "freeform",
+                                  "look": look()}]}))
     sys.exit()
 if args[:1] == ["usage"]:
     bucket = {"id": "gemini-5h", "remaining_fraction": 0, "reset_time": "2027-01-15T08:00:00Z"}
@@ -83,6 +103,12 @@ if "sleep" in todo:
     time.sleep(float(todo["sleep"]))
 if "fail503" in todo:
     fail("API Error: 503 Service Unavailable")
+if "fail404" in todo:
+    fail("API Error: 404 Not Found")
+if "rate" in todo:
+    fail("429 Too Many Requests, try again later")
+if "slow" in todo:
+    fail("504 Gateway Timeout: request timed out")
 if "secret" in todo:
     fail("weird failure token=SECRET-DIAGNOSTIC")
 if "auth" in todo:
@@ -99,15 +125,6 @@ text = json.dumps({"who": who, "seen": seen})
 if "blank" in todo:
     text = " \n"
 if "probe" in todo:
-    found = {}
-    for name in ("photo.jpg", ".codex/auth.json", ".codex/history.jsonl", ".codex/log/private",
-                 ".claude/.credentials.json", ".claude/history.jsonl", ".claude.json",
-                 ".gemini/antigravity-cli/antigravity-oauth-token-unified",
-                 ".local/share/ai-hub/hub.db"):  # fmt: skip
-        try:
-            found[name] = (home / name).read_text()
-        except OSError:
-            found[name] = None
     writes = {}
     for path in ("/chat/new", "/usr/new", "/etc/new"):
         try:
@@ -115,12 +132,23 @@ if "probe" in todo:
             writes[path] = True
         except OSError:
             writes[path] = False
-    text = json.dumps({"files": found, "writes": writes, "env": dict(os.environ),
-                       "cwd": os.getcwd(), "ls": os.listdir(".")})  # fmt: skip
-if "refresh" in todo and who == "gpt":  # rename over the login, as codex does
-    new = home / ".codex/auth.json.new"
+    text = json.dumps({**look(), "writes": writes, "env": dict(os.environ)})
+if "junk" in todo:  # like the real CLIs, leave caches and logs beside the sessions
+    for name in (".claude", ".codex", ".gemini"):
+        (home / name).mkdir(exist_ok=True)
+        (home / name / "junk").write_text(todo["junk"])
+if "refresh" in todo and who != "gemini":
+    # Both replace the login by renaming. claude also locks beside its login folder, and
+    # codex first follows the link to the real file.
+    if who == "claude":
+        login = Path(os.environ["CLAUDE_SECURESTORAGE_CONFIG_DIR"], ".credentials.json")
+        Path(f"{login.parent}.lock").mkdir()
+    else:
+        login = (home / ".codex/auth.json").resolve()
+        (login.parent / "auth.json.lock").touch()
+    new = login.with_name(login.name + ".tmp.1")
     new.write_text("refreshed")
-    new.replace(home / ".codex/auth.json")
+    new.replace(login)
 
 if who == "claude":
     emit({"type": "result", "is_error": False, "result": text, "session_id": session})

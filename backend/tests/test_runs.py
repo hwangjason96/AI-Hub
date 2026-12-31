@@ -2,6 +2,10 @@ import asyncio
 import json
 import subprocess
 import time
+from unittest.mock import patch
+
+from ai_hub.config import Config
+from ai_hub.providers import classify
 
 from .base import HubCase
 
@@ -72,10 +76,36 @@ class RunTest(HubCase):
             self.assertEqual(calls.count(model), 2)
             self.assertEqual(self.seen(results[model]), ["flaky"])  # the failed try left no trace
         self.assertNotIn("flaky", "".join(logs.output))
-        for word, count in (("fail503", 2), ("auth", 1), ("limit", 1)):
-            calls.clear()
-            await self.ask(f"all:{word}")
-            self.assertEqual(sorted(calls), sorted([*MODELS] * count))
+        for word, count, code in (
+            ("fail503", 2, "model_error"), ("fail404", 2, "model_error"),
+            ("rate", 1, "limit_reached"), ("slow", 1, "timeout"),
+            ("auth", 1, "sign_in_required"), ("limit", 1, "limit_reached"),
+        ):  # fmt: skip
+            with self.subTest(word):
+                calls.clear()
+                _, results = await self.ask(f"all:{word}")
+                self.assertEqual(sorted(calls), sorted([*MODELS] * count))
+                self.assertEqual({r["code"] for r in results.values()}, {code})
+        self.config.quick = 0  # now every error counts as a slow one
+        calls.clear()
+        await self.ask("all:fail503")
+        self.assertEqual(sorted(calls), sorted(MODELS))
+
+    def test_error_wording(self):
+        for text, code, temporary in (
+            ("404 Not Found", "model_error", True),
+            ("connection reset by peer", "model_error", True),
+            ("529 overloaded_error", "model_error", True),
+            ("exceeded retry limit, last status: 429", "limit_reached", False),
+            ("RESOURCE_EXHAUSTED", "limit_reached", False),
+            ("connection timed out", "timeout", False),
+            ("operation timeout", "timeout", False),
+            ("authentication failed or timed out", "sign_in_required", False),
+            ("Something went wrong, try again", "model_error", False),
+        ):
+            with self.subTest(text):
+                outcome = classify(text)
+                self.assertEqual((outcome.code, outcome.temporary), (code, temporary))
 
     async def test_answers_arrive_separately(self):
         _, receipt = await self.send("claude:sleep=3")
@@ -110,23 +140,93 @@ class RunTest(HubCase):
 
     async def test_sandbox(self):
         logins = {
-            "claude": ".claude/.credentials.json",
-            "gpt": ".codex/auth.json",
-            "gemini": ".gemini/antigravity-cli/antigravity-oauth-token-unified",
+            "claude": [".login/claude/.credentials.json"],
+            # The link in codex's own folder, and the real file it points to.
+            "gpt": [".codex/auth.json", ".login/codex/auth.json"],
+            "gemini": [".gemini/antigravity-cli/antigravity-oauth-token-unified"],
         }
-        chat, results = await self.ask("all:probe all:refresh")
+        chat, results = await self.ask("all:probe")
         for model in MODELS:
             with self.subTest(model):
                 probe = json.loads(results[model]["text"])
-                visible = {k: v for k, v in probe["files"].items() if v}
-                self.assertEqual(list(visible), [logins[model]])
+                self.assertEqual(probe["files"], logins[model])
                 self.assertEqual(set(probe["writes"].values()), {False})
                 self.assertEqual((probe["cwd"], probe["ls"]), ("/chat", []))
                 self.assertFalse([k for k in probe["env"] if "KEY" in k or "TOKEN" in k])
-        # A login refreshed by renaming, as codex does it, must reach the real home.
-        self.assertEqual((self.home / ".codex/auth.json").read_text(), "refreshed")
-        self.assertEqual((self.home / ".codex/history.jsonl").read_text(), "private")
         self.assertEqual(list((self.hub.runner.chats / chat / "cwd").iterdir()), [])
+
+    def real_files(self) -> dict[str, str]:
+        return {
+            str(path.relative_to(self.home)): path.read_text() if path.is_file() else ""
+            for name in (".claude", ".codex", ".gemini")
+            for path in (self.home / name).rglob("*")
+        }
+
+    async def test_only_a_login_refresh_reaches_the_real_folders(self):
+        before = self.real_files()
+        chat, _ = await self.ask("all:junk=mine")
+        self.assertEqual(self.real_files(), before)
+        await self.ask("all:refresh", chat)
+        after = self.real_files()
+        self.assertEqual(after.pop(".codex/auth.json.lock"), "")
+        changed = {".claude/.credentials.json": "refreshed", ".codex/auth.json": "refreshed"}
+        self.assertEqual(after, before | changed)
+
+    async def test_chats_share_no_state(self):
+        chat, _ = await self.ask("all:junk=mine")
+        _, same = await self.ask("all:probe", chat)
+        _, other = await self.ask("all:probe")
+        for model in MODELS:
+            self.assertEqual(json.loads(same[model]["text"])["junk"], ["mine"] * 3)
+            self.assertEqual(json.loads(other[model]["text"])["junk"], [])
+
+    async def test_codex_helpers_are_sandboxed(self):
+        limits = []
+
+        def capture(found):
+            limits.append(found)
+
+        with patch("ai_hub.runner.codex_reset", capture):
+            await self.ask("gpt:limit")
+        models = json.loads((self.config.data / "codex-models.json").read_text())["models"]
+        for look in (models[0]["look"], limits[0]["look"]):
+            self.assertEqual(look["files"], [".codex/auth.json", ".login/codex/auth.json"])
+            self.assertEqual((look["cwd"], look["ls"]), ("/chat", []))
+        self.assertEqual(list(self.config.data.glob("scratch-*")), [])
+
+    async def test_missing_login(self):
+        paths = (
+            ".claude/.credentials.json", ".codex/auth.json",
+            ".gemini/antigravity-cli/antigravity-oauth-token-unified",
+        )  # fmt: skip
+        for path in paths:
+            (self.home / path).unlink()
+        _, results = await self.ask("hello")
+        self.assertEqual({r["code"] for r in results.values()}, {"sign_in_required"})
+        for path in paths:  # not even the folder is there
+            for file in (self.home / path).parent.rglob("*"):
+                if file.is_file():
+                    file.unlink()
+        (self.home / ".claude").rmdir()
+        _, results = await self.ask("hello")
+        self.assertEqual({r["code"] for r in results.values()}, {"sign_in_required"})
+
+    async def test_first_version_sessions_still_work(self):
+        chat, _ = await self.ask("cedar")
+        for model, folder in (("claude", ".claude/projects"), ("gpt", ".codex/sessions")):
+            [state] = (self.hub.runner.chats / chat / model).iterdir()
+            (state / folder).rename(state / ".sessions")
+        _, results = await self.ask("which word?", chat)
+        for model in MODELS:
+            self.assertEqual(self.seen(results[model]), ["cedar", "which word?"])
+
+    def test_system_bwrap(self):
+        self.assertEqual(self.config.bwrap, "/usr/bin/bwrap")
+        with self.hub.runner._scratch() as (state, cwd):
+            command = self.hub.runner.command(cwd, "gemini", state, [])
+        self.assertEqual(command[0], "/usr/bin/bwrap")
+        with self.assertRaises(ValueError):
+            Config(host="pi.example.ts.net", home=self.home, bwrap="/nowhere/bwrap")
 
 
 class TimeoutTest(HubCase):

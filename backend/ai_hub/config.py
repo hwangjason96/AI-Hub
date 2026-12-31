@@ -2,18 +2,12 @@
 
 import os
 import re
-import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
 MODELS = ("claude", "gpt", "gemini")
 REPO = Path(__file__).resolve().parents[2]
-
-
-def find_bwrap(home: Path) -> str:
-    """Prefer the system bubblewrap, else the copy that ships with codex."""
-    bundled = home / ".codex/packages/standalone/current/codex-resources/bwrap"
-    return shutil.which("bwrap") or str(bundled)
+BWRAP = "/usr/bin/bwrap"
 
 
 @dataclass
@@ -26,7 +20,8 @@ class Config:
     public: Path = REPO / "frontend/public"
     timeout: float = 300  # seconds per answer, including the one retry
     retry_delay: float = 2
-    bwrap: str = ""
+    quick: float = 15  # an error slower than this is not retried
+    bwrap: str = BWRAP
     binaries: dict[str, str] = field(default_factory=dict)
     models: dict[str, str] = field(default_factory=dict)
 
@@ -38,7 +33,8 @@ class Config:
         if not self.host and not self.allow_localhost:
             raise ValueError("Set AI_HUB_HOST, or AI_HUB_ALLOW_LOCALHOST=1 for tests")
         self.data = self.data or self.home / ".local/share/ai-hub"
-        self.bwrap = self.bwrap or find_bwrap(self.home)
+        if not Path(self.bwrap).is_file():
+            raise ValueError(f"{self.bwrap} is missing. Run: sudo apt install bubblewrap")
         bin_dir = self.home / ".local/bin"
         for model, name in zip(MODELS, ("claude", "codex", "agy")):
             self.binaries.setdefault(model, str(bin_dir / name))

@@ -8,11 +8,10 @@ from pathlib import Path
 from aiohttp.test_utils import TestClient, TestServer
 
 from ai_hub.app import HUB, make_app
-from ai_hub.config import Config, find_bwrap
+from ai_hub.config import Config
 
 HOST = "pi.example.ts.net"
 FAKE = str(Path(__file__).with_name("fake_cli.py"))
-BWRAP = find_bwrap(Path.home())
 
 
 def new_id() -> str:
@@ -34,6 +33,9 @@ class HubCase(unittest.IsolatedAsyncioTestCase):
             ".codex/auth.json": "codex-login",
             ".codex/history.jsonl": "private",
             ".codex/log/private": "private",
+            ".codex/config.toml": "private",
+            ".codex/AGENTS.md": "private",
+            "AGENTS.md": "private",
             ".gemini/antigravity-cli/antigravity-oauth-token-unified": "agy-login",
             ".gemini/antigravity-cli/antigravity-oauth-token-unified-session": "",
         }.items():
@@ -45,7 +47,7 @@ class HubCase(unittest.IsolatedAsyncioTestCase):
         (self.public / "index.html").write_text("<h1>hub</h1>")
         (Path(temporary.name) / "outside.txt").write_text("outside")
         self.config = Config(
-            host=HOST, home=self.home, public=self.public, bwrap=BWRAP,
+            host=HOST, home=self.home, public=self.public,
             timeout=self.timeout, retry_delay=0.05,
             binaries=dict.fromkeys(("claude", "gpt", "gemini"), FAKE),
         )  # fmt: skip

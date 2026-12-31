@@ -41,10 +41,15 @@ The tests use a fake CLI inside the real sandbox, so they cost no tokens.
 | `providers.py` | Each CLI's flags, output format and error wording |
 | `sandbox.py` | The bubblewrap command line |
 
-**Sandbox.** All three CLIs run in bubblewrap with a read-only system, an empty read-only
-working folder and a home that holds only this chat's session and that CLI's login. The
-system `bwrap` is used if installed, otherwise the one bundled with codex. The network stays
-open because the CLIs need it.
+**Sandbox.** Every CLI call, including codex's model list and usage checks, runs in the
+system's `/usr/bin/bwrap` (`sudo apt install bubblewrap`) with a read-only system, an empty
+read-only working folder and a private home. The network stays open because the CLIs need it.
+
+**Logins.** Each chat has its own `~/.claude`, `~/.codex` and `~/.gemini`, so nothing is shared
+between chats or left in the real folders. The real Claude and codex folders are mounted
+separately with everything but the login masked, because a refreshed login must replace the
+real file. Claude finds its login through `CLAUDE_SECURESTORAGE_CONFIG_DIR`, codex through a
+link. Swapping these methods would lose refreshed logins. The Gemini login is read-only.
 
 **Tools.** Each CLI is also stripped of its tools. Claude gets `--tools ""`, and a deny rule
 that stops `@file` in a prompt from attaching a file. GPT gets a copy of codex's model list
@@ -55,5 +60,5 @@ agent whose only tool is `search_web`; without it, agy runs shell commands unask
 original only when the answer is saved, in the same transaction. A failed, retried or
 interrupted call therefore leaves nothing behind, and its prompt is sent with the next one.
 
-**Retry.** A temporary error (404, 429, 5xx, network) is retried once. Limits, sign-in problems,
-full contexts, timeouts and empty answers are not.
+**Retry.** A connection or server error (such as 404, 500 or 503) within 15 seconds is retried
+once. Rate limits, timeouts, sign-in problems, full contexts and empty answers are not.

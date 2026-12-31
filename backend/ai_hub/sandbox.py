@@ -1,7 +1,7 @@
 """Bubblewrap command lines for the three CLIs.
 
 Inside, a CLI sees a read-only system, an empty read-only working folder (/chat),
-this chat's own saved session as its home, and its own login. The rest of the real
+this chat's own private folder as its home, and its own login. The rest of the real
 home, the other chats and the other CLIs' logins do not exist there.
 """
 
@@ -47,23 +47,32 @@ def wrap(
     return cmd + ["--", "/opt/cli", *args]
 
 
-def login_mounts(login: Path, keep: set[str], sessions: str, state: Path) -> list[str]:
-    """Expose a CLI's login folder with everything but the login itself masked.
+def login_folder(home: Path, name: str) -> Path:
+    """Where a CLI finds its real login folder, apart from its own private one."""
+    return home / ".login" / name
+
+
+def login_mounts(login: Path, keep: set[str], inside: Path) -> list[str]:
+    """Expose a CLI's real login folder with everything but the login itself masked.
 
     The folder must be mounted whole and writable because the CLIs refresh a login
-    by renaming a new file over the old one, under a lock file beside it. Mounting
-    just the file would lose the refreshed login and sign the user out.
+    by renaming a new file over the old one, under a lock beside it. Mounting just the
+    file would lose the refreshed login and sign the user out. It is mounted away from
+    the CLI's own folder, so that nothing but a refresh writes to it.
     """
-    saved = state / ".sessions"
-    saved.mkdir(exist_ok=True)
-    out = ["--bind", str(login), str(login)]
+    out = ["--bind", str(login), str(inside)]
     for entry in sorted(login.iterdir()):
-        if entry.name in keep or entry.name.endswith(".lock") or entry.name == sessions:
+        name = entry.name
+        if name in keep or name.endswith((".lock", ".lock.owner")):
+            continue
+        # Half-written files. One could vanish before bwrap starts, and masking a missing
+        # path would create it in the real folder.
+        if ".tmp." in name or name.startswith(".auth-"):
             continue
         if entry.is_symlink():
             continue  # its target is not mounted, so it dangles inside
         if entry.is_dir():
-            out += ["--tmpfs", str(entry)]
+            out += ["--tmpfs", str(inside / name)]
         else:
-            out += ["--ro-bind", "/dev/null", str(entry)]
-    return out + ["--bind", str(saved), str(login / sessions)]
+            out += ["--ro-bind", "/dev/null", str(inside / name)]
+    return out
