@@ -29,6 +29,10 @@ class Unsafe(Exception):
     """The repo holds something other than regular files with plain paths."""
 
 
+class RepoError(Exception):
+    """Git or the repo's files failed."""
+
+
 def branch(task_id: str) -> str:
     return f"refs/heads/task/{task_id}"
 
@@ -53,6 +57,8 @@ class Git:
                 yield repo
         except (FileNotFoundError, NotADirectoryError) as problem:
             raise Changed("folder") from problem
+        except (OSError, subprocess.SubprocessError, ValueError) as problem:
+            raise RepoError from problem
 
     def run(self, repo: int, *args: str, data: bytes = b"", env=None, codes=(0,)):
         done = subprocess.run(

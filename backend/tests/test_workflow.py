@@ -911,6 +911,18 @@ class CliTest(TaskCase):
         await self.do(doc, "resume")
         await self.until(task_id, "awaiting_approval")
 
+    async def test_only_git_trouble_is_called_a_repo_error(self):
+        def broken(*_, **__):
+            raise PermissionError
+
+        for name, target, method, code in (
+            ("git", self.flow.git, "run", "repo_error"),
+            ("other", self.flow.box, "packages", "internal_error"),
+        ):
+            with patch.object(target, method, broken):
+                _, task_id = await self.project(name)
+                self.assertEqual((await self.until(task_id, "failed"))["error"]["code"], code)
+
     async def test_a_cli_that_cannot_start_is_a_model_error(self):
         async def broken(*_):
             raise PermissionError

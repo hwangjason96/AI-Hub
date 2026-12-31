@@ -7,7 +7,6 @@ through act(), between two awaits of the worker, and are saved with their receip
 
 import asyncio
 import logging
-import subprocess
 import tempfile
 import time
 from datetime import UTC, datetime, timedelta
@@ -16,7 +15,7 @@ from pathlib import Path
 from . import agents
 from .agents import NAMES, OWNER, Stop, failure
 from .config import Config
-from .gitwork import Changed, Git, Unsafe
+from .gitwork import Changed, Git, RepoError, Unsafe
 from .runner import Runner
 from .store import Rejected, Store, now
 from .tasks import ACTIONS, MAX_CALLS, TERMINAL, Tasks, allowed, layers_to_fix
@@ -221,7 +220,7 @@ class Workflow:
             return Stop("unsafe_path")
         if isinstance(problem, SandboxError):
             return Stop("sandbox_error")
-        if isinstance(problem, (OSError, subprocess.SubprocessError, ValueError)):
+        if isinstance(problem, RepoError):
             return Stop("repo_error")
         return Stop("internal_error")
 

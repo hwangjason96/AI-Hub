@@ -204,3 +204,15 @@ class BoxTest(unittest.IsolatedAsyncioTestCase):
                 await job
         self.assertEqual(len(gone), 1)
         self.assertIsNotNone(gone[0])
+
+    async def test_a_job_that_ends_at_the_gate(self):
+        self.case("pass")
+        ready = self.box._ready
+
+        async def killed(process, group, report):
+            await ready(process, group, report)
+            (group / "cgroup.kill").write_text("1")
+            await process.wait()
+
+        with patch.object(self.box, "_ready", killed), self.assertRaises(SandboxError):
+            await self.box.run(self.source)

@@ -103,13 +103,24 @@ class TestBox:
 
     async def run(self, project: Path) -> dict:
         """The tests object of the API, without head."""
+        try:
+            return await self._run(project)
+        except OSError as problem:
+            raise SandboxError("the test job failed") from problem
+
+    async def _run(self, project: Path) -> dict:
         if not (self.config.test_venv / "bin/python").exists():
             raise SandboxError("no test environment")
         unit = f"{self.prefix}{uuid.uuid4().hex}.scope"
-        report, write = os.pipe()
-        gate, release = os.pipe()
-        os.set_blocking(report, False)
         process = group = None
+        report, write = os.pipe()
+        try:
+            gate, release = os.pipe()
+        except OSError:
+            os.close(report)
+            os.close(write)
+            raise
+        os.set_blocking(report, False)
         try:
             try:
                 process = await asyncio.create_subprocess_exec(
@@ -118,8 +129,6 @@ class TestBox:
                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
                     start_new_session=True,
                 )  # fmt: skip
-            except OSError as problem:
-                raise SandboxError("the sandbox cannot be launched") from problem
             finally:
                 os.close(write)
                 os.close(gate)
