@@ -4,10 +4,12 @@ import unittest
 from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
-from ai_hub import automate, datasets, usage, workflow
+from ai_hub import agents, app, automate, datasets, usage, workflow
 from ai_hub.datasets import DataError
 from ai_hub.providers import Outcome
+from ai_hub.gitwork import RepoError
 from ai_hub.testbox import SandboxError
+from ai_hub.trainbox import CheckBox
 
 from .base import new_id
 from .test_datasets import days, table
@@ -70,6 +72,7 @@ class AutoCase(TaskCase, TrainingCase):
             result.score = case.scores.pop(0) if len(case.scores) > 1 else case.scores[0]
 
         hub.runner.refresh, hub.runner.probe = refresh, probe
+        hub.runner.signed_in = lambda model: True
         hub.training.check_box.check = check
         hub.training.box.score = score
 
@@ -341,11 +344,13 @@ class TroubleTest(AutoCase):
         self.assertIn("training_failed", self.prompts("plan")[-1])
 
     async def test_trouble_that_is_not_the_changes_fault_waits_for_resume(self):
-        for trouble, code in ((SandboxError("x"), "sandbox_error"),
-                              (DataError("disk_full"), "disk_full")):  # fmt: skip
-            with self.subTest(code=code):
+        for i, (trouble, code) in enumerate((
+            (SandboxError("x"), "sandbox_error"), (DataError("disk_full"), "disk_full"),
+            ("sandbox_error", "sandbox_error"), ("disk_full", "disk_full"),
+        )):  # fmt: skip
+            with self.subTest(code=code, i=i):
                 self.checks = [trouble, None]
-                project_id = await self.trainable(f"P-{code.replace('_', '-')}")
+                project_id = await self.trainable(f"P-{i}")
                 await self.on(project_id)
                 found = await self.paused(project_id, code)
                 task = await self.task(found["current"]["task_id"])
@@ -419,7 +424,7 @@ class MinorTest(AutoCase):
         self.script["audit"] = [self.offer("<p>better</p>\n"), audit()]
         project_id = await self.trainable()
         await self.on(project_id)
-        _, second, _ = await self.cycles(project_id, 3)
+        _, second, *_ = await self.cycles(project_id, 4)
         await self.off(project_id)
         task = await self.task(second["task_id"])
         self.assertEqual((second["outcome"], second["pending"], task["calls"]), ("kept", [], 5))
@@ -428,8 +433,36 @@ class MinorTest(AutoCase):
                          "<p>better</p>\n")  # fmt: skip
         plans = self.prompts("plan")
         self.assertIn("+<p>better</p>", plans[1])
-        if len(plans) > 2:
-            self.assertNotIn("+<p>better</p>", plans[2])
+        self.assertNotIn("+<p>better</p>", plans[2])
+
+    async def test_a_small_fix_that_makes_the_project_too_large_is_dropped(self):
+        self.script["audit"] = [self.offer("x" * 50_000), audit()]
+        project_id = await self.trainable()
+        with patch.object(agents, "MAX_SNAPSHOT", 40_000):
+            await self.on(project_id)
+            _, second = await self.cycles(project_id, 2)
+            await self.off(project_id)
+        task = await self.task(second["task_id"])
+        self.assertEqual((second["outcome"], task["steps"][-3]["error"]["code"]), ("kept", "context_limit"))
+
+    async def test_off_during_the_audit_leaves_the_small_fix_out(self):
+        project_id = await self.trainable()
+
+        async def turn_off():
+            self.script.pop("audit")
+            await self.press(project_id, "off")
+            return self.offer("<p>better</p>\n")
+
+        self.script["audit"] = [turn_off]
+        await self.on(project_id)
+        found = await self.when(project_id, lambda f: f["setting"]["status"] == "off" and f["cycles"])
+        task = await self.task(found["cycles"][0]["task_id"])
+        self.assertEqual((found["cycles"][0]["outcome"], task["automatic"]), ("handed_off", False))
+        checked = self.checked
+        await self.do(task, "resume")
+        task = await self.until(task["task_id"], "awaiting_review")
+        self.assertEqual((task["head"], self.checked), (task["audit"]["head"], checked))
+        self.assertNotIn("better", self.git("Digits", "show", f"{task['head']}:frontend/index.html").stdout)
 
     async def test_a_small_fix_that_fails_is_dropped(self):
         for name, reply, results in (
@@ -519,6 +552,37 @@ class QuotaTest(AutoCase):
         await self.press(project_id, "resume")
         self.assertEqual((await self.cycles(project_id, 2))[1]["outcome"], "kept")
         self.assertEqual((await self.off(project_id))["session"]["probes"], self.probes)
+
+    async def test_a_window_that_was_not_renewed_at_its_reset_still_counts(self):
+        self.quota["gemini"] = known(weekly=85.0, reset=at(-5))
+        project_id = await self.trainable()
+        await self.on(project_id)
+        await self.paused(project_id, "weekly_cap")
+        await asyncio.sleep(0.5)  # over two more checks
+        await self.paused(project_id, "weekly_cap")
+        self.assertEqual((self.asked, self.probes), ([], 0))
+        self.quota["gemini"] = known()
+        self.assertEqual((await self.cycles(project_id, 2))[1]["outcome"], "kept")
+
+    async def test_claude_is_not_asked_when_its_saved_reading_forbids_it(self):
+        project_id = await self.trainable()
+        save = self.hub.store.save_usage
+        save("claude", known(weekly=85.0, reset=at(3600)))
+        await self.on(project_id)
+        await self.paused(project_id, "weekly_cap")
+        await self.off(project_id)
+        save("claude", known(status="overage"))
+        for _ in range(2):  # Off does not clear it
+            await self.on(project_id)
+            await self.paused(project_id, "overage")
+            save("claude", usage.reading(None, None))  # a call without figures proves nothing
+            await self.off(project_id)
+        self.assertEqual((self.asked, self.probes), ([], 0))
+        await self.on(project_id)
+        await self.paused(project_id, "overage")
+        await self.press(project_id, "resume")
+        self.assertEqual((await self.cycles(project_id, 2))[-1]["outcome"], "kept")
+        self.assertGreaterEqual(self.probes, 1)
 
     def test_readings(self):
         codex = usage.codex({
@@ -676,7 +740,6 @@ class RestartTest(AutoCase):
         self.script["compute"] = [hang, files(model__py="V = 7\n")]
         await asyncio.wait_for(begun.wait(), 10)
         before = (await self.look(project_id))["current"]
-        plans = len(self.prompts("plan"))
         await again()  # during a model call
         begun.clear()
         real = automate.Automate._undo
@@ -693,7 +756,9 @@ class RestartTest(AutoCase):
                          (before["cycle_id"], before["task_id"], "undone"))  # fmt: skip
         self.assertEqual(self.log()[0], f"Undo merge/{second['task_id']}")
         self.assertEqual(self.log().count(f"Undo merge/{second['task_id']}"), 1)
-        self.assertEqual(len([p for p in self.prompts("plan")[:plans]]), 1)
+        steps = [s["step"] for s in (await self.task(second["task_id"]))["steps"]]
+        self.assertEqual((steps.count("plan"), steps.count("critique")), (1, 1))
+        self.assertEqual(second["calls"]["claude"], 2)  # the call cut off counts too
         await self.off(project_id)
 
     async def test_a_restart_keeps_the_setting_the_pause_and_closes_a_report(self):
@@ -793,6 +858,50 @@ class ReturnTest(AutoCase):
                          ("Digits", [], "automation_busy"))  # fmt: skip
         status, found = await self.get(f"{path}/automation", params={"before": new_id()})
         self.assertEqual(found["error"]["code"], "cycle_not_found")
+
+    async def test_return_waits_for_that_projects_own_work_while_another_is_automated(self):
+        project_id = await self.trainable()
+        other, first = await self.project("Other")
+        merged = await self.merged(first)
+        _, change = await self.modify(other)
+        await self.until(change["task_id"], "awaiting_approval")
+        await self.on(project_id)
+        _, body = await self.go(other, merged["head"], first)
+        self.assertEqual(body["error"]["code"], "project_busy")
+        await self.off(project_id)
+
+    async def test_only_a_return_that_happened_forgets_open_findings(self):
+        project_id, first = await self.project()
+        await self.merged(first)
+        _, receipt = await self.modify(project_id)
+        new = await self.merged(receipt["task_id"])
+        cycles = self.hub.store.cycles
+        with self.hub.store.db:
+            cycles.save_memory(project_id, cycles.memory(project_id) | {"pending": ["open"]})
+        with patch.object(self.hub.workflow.git, "restore", side_effect=RepoError()):
+            _, back = await self.go(project_id, new["head"], first)
+            await self.until(back["task_id"], "failed")
+        self.assertEqual(cycles.memory(project_id)["pending"], ["open"])
+        _, back = await self.go(project_id, new["head"], first)
+        await self.until(back["task_id"], "merged")
+        self.assertEqual(cycles.memory(project_id)["pending"], [])
+
+    async def test_no_worker_starts_before_old_jobs_are_gone(self):
+        await self.shut()
+        real, tries = CheckBox.sweep, []
+
+        def sweep(box):
+            tries.append(1)
+            if len(tries) == 1:
+                raise SandboxError("systemd does not answer")
+            real(box)
+
+        with patch.object(CheckBox, "sweep", sweep), patch.object(app, "RETRY", 0.5):
+            await self.boot()
+            await asyncio.sleep(0.3)
+            self.assertEqual((tries, self.hub.workflow.worker, self.hub.automate.workers), ([1], None, []))
+            await asyncio.sleep(1)
+        self.assertEqual((len(tries), len(self.hub.automate.workers)), (2, 2))
 
     async def test_a_project_without_training_cannot_be_automated(self):
         project_id, task_id = await self.project()

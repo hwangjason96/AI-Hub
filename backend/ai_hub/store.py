@@ -102,11 +102,17 @@ class Store:
         return {model: found.get(model, UNKNOWN) for model in MODELS}
 
     def save_usage(self, model: str, reading: dict):
-        """An unusable reading keeps the last good figures and their time, but not their status."""
+        """An unusable reading keeps the last good figures and their time, but not their status.
+
+        Paid use stays on record until a reading with figures says that it is over.
+        """
         if not reading["weekly"]:
-            keep = {k: self.usage()[model][k] for k in ("observed_at", "weekly", "five_hour")}
-            if reading["status"] != "unknown":
-                keep["observed_at"] = reading["observed_at"]
+            old = self.usage()[model]
+            keep = {"weekly": old["weekly"], "five_hour": reading["five_hour"] or old["five_hour"]}
+            if reading["status"] == "unknown":
+                keep["observed_at"] = old["observed_at"]
+            if old["status"] == "overage" and reading["status"] in ("unknown", "limit_reached"):
+                keep |= {"status": old["status"], "message": old["message"]}
             reading = reading | keep
         self.db.execute("INSERT OR REPLACE INTO usage VALUES (?, ?)", (model, json.dumps(reading)))
         self.changed()

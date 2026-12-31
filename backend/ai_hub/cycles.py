@@ -11,6 +11,8 @@ SESSIONS = 10
 SETTING = {
     "version": 1, "project_id": None, "session_id": None, "stopping": False, "checking": False,
     "next_at": None, "waiting_on": None, "pauses": [],
+    "cycle_id": None,  # the one under way
+    "verify": False,  # you pressed Resume after paid use, so Claude may be asked once
 }  # fmt: skip
 MEMORY = {
     "last_start": None, "pending": [], "reviews": [], "failures": [],

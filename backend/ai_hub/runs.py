@@ -193,10 +193,9 @@ class Runs:
         return sorted(docs, key=lambda d: (d["finished_at"], d["run_id"]), reverse=True)
 
     def first_busy(self) -> dict | None:
-        row = self.db.execute(
-            f"SELECT * FROM runs WHERE {BUSY} ORDER BY status = 'queued', created_at, run_id"
-        ).fetchone()
-        return self._doc(row) if row else None
+        """The run that the worker takes next or has now."""
+        found = self.next_job()
+        return self.load(found[0]) if found else None
 
     def save(self, doc: dict, at: str, visible=True, points=(), action=None, accepted_final=False):
         """Save a run, with new loss points or the request that changed it."""

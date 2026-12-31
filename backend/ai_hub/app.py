@@ -20,6 +20,7 @@ from .training import Training
 from .workflow import ACTIONS, Workflow
 
 log = logging.getLogger("ai_hub")
+RETRY = 5  # seconds
 
 MAX_PROMPT = 16_000
 MAX_NAME, MAX_GOAL, MAX_METRIC = 64, 16_000, 128
@@ -446,11 +447,25 @@ class Hub:
         )
 
     async def start(self, _app=None):
+        self.starting = asyncio.create_task(self._start())
+
+    async def _start(self):
+        """No worker starts before the jobs of an earlier hub are seen to be gone."""
+        while True:
+            try:
+                await asyncio.to_thread(self.workflow.box.sweep)
+                await self.training.recover()
+                break
+            except Exception as problem:
+                log.error("old jobs: %s", type(problem).__name__)
+                await asyncio.sleep(RETRY)
         self.workflow.start()
         self.training.start()
         self.automate.start()
 
     async def close(self, _app=None):
+        self.starting.cancel()
+        await asyncio.gather(self.starting, return_exceptions=True)
         await self.automate.stop()
         await asyncio.gather(self.workflow.stop(), self.training.stop())
         await self.projects.stop()

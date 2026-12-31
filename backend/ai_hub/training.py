@@ -126,7 +126,6 @@ class Training:
         self.box = TrainBox(config)
         self.check_box = CheckBox(config)
         self.lock = asyncio.Lock()  # one sandbox of this size at a time, jobs and checks together
-        self.swept = asyncio.Event()  # old jobs are gone
         self.weights = config.data / "weights"
         self.weights.mkdir(mode=0o700, exist_ok=True)
         self.enabled = True  # off in tests that look at other things
@@ -277,14 +276,13 @@ class Training:
         if size > MAX_SOURCE:
             return failed("resource_limit", "The project's files are over 16 MiB together.")
         if not all((source / name).is_file() for name in FILES):
-            return failed("training_failed", "train.py or training.json is missing.")
+            return failed("test_failed", "train.py or training.json is missing.")
         try:
             config = read_config((source / "training.json").read_bytes())
         except ValueError:
-            return failed("training_failed", "training.json does not follow the training contract.")
+            return failed("test_failed", "training.json does not follow the training contract.")
         if (config["data"], config["settings"]["seed"]) != (before["data"], before["settings"]["seed"]):
-            return failed("training_failed", "This change may not touch data or seed in training.json.")
-        await self.swept.wait()
+            return failed("test_failed", "This change may not touch data or seed in training.json.")
         result = Result()
         with tempfile.TemporaryDirectory(
             dir=self.config.data, prefix="scratch-", ignore_cleanup_errors=True
@@ -297,10 +295,15 @@ class Training:
                 await self.check_box.check(source, data, config["settings"], staging, result)
         if not result.code:
             return None
+        if result.code == "disk_full":  # not this change's fault
+            raise DataError("disk_full")
+        if result.code == "sandbox_error":
+            raise SandboxError(result.output or "The training check could not run.")
         text = MESSAGES[result.code]
         if result.code == "timeout":
             text = "Training did not report a first loss within 5 minutes."
-        return failed(result.code, text, result.output or "") | {"truncated": result.truncated}
+        code = result.code if result.code in ("timeout", "resource_limit") else "test_failed"
+        return failed(code, text, result.output or "") | {"truncated": result.truncated}
 
     def _find(self, run_id: str) -> dict:
         doc = self.runs.load(run_id)
@@ -374,17 +377,10 @@ class Training:
             await asyncio.gather(self.worker, return_exceptions=True)
 
     async def _work(self):
-        tidy = False
         while True:
             self.event.clear()
             wait = None
             try:
-                if not tidy:  # nothing runs before old jobs are seen to be gone
-                    for box in (self.box, self.check_box):
-                        await asyncio.to_thread(box.sweep)
-                    await asyncio.to_thread(self._tidy, self.runs.data_ids(), self.runs.publishing())
-                    tidy = True
-                    self.swept.set()
                 if found := self.runs.next_job():
                     await self._run(found)
                     continue
@@ -396,6 +392,12 @@ class Training:
                     await self.event.wait()
             except TimeoutError:
                 pass
+
+    async def recover(self):
+        """End the jobs of an earlier hub and remove what they left."""
+        for box in (self.box, self.check_box):
+            await asyncio.to_thread(box.sweep)
+        await asyncio.to_thread(self._tidy, self.runs.data_ids(), self.runs.publishing())
 
     def _tidy(self, data_ids: set[str], publishing: set[str]):
         for path in self.weights.glob(".staging-*"):

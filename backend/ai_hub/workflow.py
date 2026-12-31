@@ -179,13 +179,12 @@ class Workflow:
             await asyncio.gather(self.worker, return_exceptions=True)
 
     async def _work(self):
-        await asyncio.to_thread(self._sweep)
         while True:
             self.event.clear()
             wait = None
             try:
                 doc = self.tasks.next_quick() or self.tasks.holder() or self.tasks.next_queued()
-                if doc:
+                if doc and not self._called_off(doc):
                     if doc["automatic"] and not self.auto.stopping() and (pick := decision(doc)):
                         self._decided(doc, pick)
                         continue
@@ -206,11 +205,10 @@ class Workflow:
             except TimeoutError:
                 pass
 
-    def _sweep(self):
-        try:
-            self.box.sweep()
-        except Exception as problem:
-            log.error("test jobs: %s", type(problem).__name__)
+    def _called_off(self, doc: dict) -> bool:
+        """Off came before this automatic task began. The coordinator cancels it."""
+        return (doc["automatic"] and doc["type"] != "return" and doc["status"] == "queued"
+                and not doc["step"] and self.auto.stopping())  # fmt: skip
 
     async def _job(self, work):
         """Run cancellable work. A decision may cancel the job, stopping the hub cancels both."""
@@ -437,6 +435,13 @@ class Workflow:
                     self.git.merge, project, task_id, doc["_main"], doc["head"], self.started
                 )
             await self._thread(self.git.drop_branch, project, task_id, {doc["head"]})
+            if doc["type"] == "return" and not doc["automatic"]:  # what was open belongs to the past
+                memory = self.store.cycles.memory(doc["project_id"])
+                with self.store.db:
+                    self.store._begin()
+                    self.store.cycles.save_memory(
+                        doc["project_id"], memory | {"pending": [], "reviews": []}
+                    )
             self._close(doc, "completed", now())
             doc.update(status="merged", tag=f"merge/{task_id}", _journal=None)
             self._save(doc, "merged")
@@ -511,7 +516,9 @@ class Workflow:
         if doc["calls"] >= doc["call_limit"]:
             raise self._no_calls(doc, model)
         self._open(doc, model)
+        charged = doc.setdefault("_charged", {})
         doc["calls"] += 1
+        charged[model] = charged.get(model, 0) + 1
         self._save(doc)
         began = time.monotonic()
         outcome = await self.runner.agent(model, step, text, system)
@@ -529,6 +536,7 @@ class Workflow:
         if paused:
             if not outcome.worked:
                 doc["calls"] -= 1  # turned away before any work
+                doc["_charged"][model] -= 1
             if doc["calls"] >= doc["call_limit"]:
                 raise self._no_calls(doc, model)
             self._pause(doc, model, code, outcome.reset_at)
@@ -789,6 +797,9 @@ class Workflow:
 
     async def _do_minor(self, doc: dict):
         """Try the one small fix Gemini offered with a passing audit. If it fails, leave it out."""
+        if not doc["automatic"]:  # Off came first, and only Automate makes such fixes
+            doc["_minor"] = None
+            return self._to_review(doc)
         _, project = self._project(doc)
         head = doc["head"]
         self._open(doc, "gemini")
@@ -797,6 +808,7 @@ class Workflow:
         try:
             files = await self._thread(self.git.files, project, head)
             edits = agents.read_minor(doc["_minor"], doc["audit"]["findings"], files)
+            agents.snapshot(files | {p: ("", t.encode()) for p, t in edits.items()})
             commit = await self._thread(
                 self.git.commit, project, head, edits, f"Gemini: minor fix\n\nTask: {doc['task_id']}"
             )

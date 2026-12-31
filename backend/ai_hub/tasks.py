@@ -169,7 +169,10 @@ class Tasks:
 
     def calls(self, task_id: str) -> dict[str, int]:
         """Charged model calls of a task, per model."""
-        found = {}
+        doc = self.load(task_id)
+        if doc and "_charged" in doc:
+            return {model: count for model, count in doc["_charged"].items() if count}
+        found = {}  # tasks from before Stage 6 have only the log
         for row in self.db.execute(
             "SELECT data FROM task_log WHERE task_id = ? AND kind = 'call'", (task_id,)
         ):

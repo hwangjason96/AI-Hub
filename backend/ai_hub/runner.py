@@ -41,6 +41,8 @@ class Runner:
         self.store = store
         self.chats = config.data / "chats"
         self.tasks: set[asyncio.Task] = set()
+        self.readings: dict[str, asyncio.Task] = {}
+        self.closing = False
         self.catalogue_lock = asyncio.Lock()
 
     def recover(self):
@@ -62,9 +64,11 @@ class Runner:
 
     async def stop(self):
         """Kill running calls. Their results stay pending for recover() to close."""
-        for task in list(self.tasks):
+        self.closing = True
+        jobs = [*self.tasks, *self.readings.values()]
+        for task in jobs:
             task.cancel()
-        await asyncio.gather(*self.tasks, return_exceptions=True)
+        await asyncio.gather(*jobs, return_exceptions=True)
 
     async def _answer(self, chat_id: str, turn_id: str, model: str):
         started = time.monotonic()
@@ -178,6 +182,11 @@ class Runner:
     def _note(self, model: str, out: str, outcome: Outcome):
         """Every Claude call tells how much of the account's limits is used."""
         if model != "claude":
+            if outcome.code in ("limit_reached", "sign_in_required"):
+                self.store.save_usage(model, usage.reading(None, None, outcome.code))
+            elif not self.closing and model not in self.readings:  # free, but takes a few seconds
+                self.readings[model] = task = asyncio.create_task(self.refresh(model))
+                task.add_done_callback(lambda _: self.readings.pop(model))
             return
         found = usage.claude(json_lines(out))
         if not found and outcome.code in ("limit_reached", "sign_in_required"):
@@ -185,9 +194,12 @@ class Runner:
         if found:
             self.store.save_usage(model, found)
 
+    def signed_in(self, model: str) -> bool:
+        return all(login.exists() for login in PROVIDERS[model].logins(self.config.home))
+
     async def refresh(self, model: str):
         """Save a new reading for GPT or Gemini. Makes no model call."""
-        if not all(login.exists() for login in PROVIDERS[model].logins(self.config.home)):
+        if not self.signed_in(model):
             found = usage.reading(None, None, "sign_in_required")
         else:
             try:

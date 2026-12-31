@@ -177,6 +177,9 @@ class Automate:
     def _occupied(self, project_id: str) -> str | None:
         if self.cycles.owner():
             return "automation_busy"
+        return self._working(project_id)
+
+    def _working(self, project_id: str) -> str | None:
         if self.tasks.busy(project_id):
             return "project_busy"
         return "run_busy" if self.store.runs.active(project_id) else None
@@ -309,12 +312,13 @@ class Automate:
         due = memory["last_start"] and moment(HOUR, memory["last_start"])
         setting.update(
             project_id=project_id, session_id=session["session_id"], stopping=False, pauses=[],
-            waiting_on=None, checking=False, next_at=max(session["started_at"], due or ""),
+            waiting_on=None, checking=False, verify=False, next_at=max(session["started_at"], due or ""),
         )  # fmt: skip
         self.cycles.save_memory(project_id, memory | {"failures": []})
 
     def _resume(self, setting: dict):
         """You say the trouble is dealt with. Work that failed because of it gets a new ID."""
+        setting["verify"] |= any(p["code"] == "overage" for p in setting["pauses"])
         setting["pauses"] = [p for p in setting["pauses"] if p["code"] in TIMED]
         project_id = setting["project_id"]
         memory = self.cycles.memory(project_id)
@@ -369,7 +373,7 @@ class Automate:
                 raise Rejected("version_not_found")
             if self.cycles.owner() == project_id:
                 raise Rejected("automation_busy")
-            if (code := self._occupied(project_id)) and code != "automation_busy":
+            if code := self._working(project_id):  # another project under Automate is no obstacle
                 raise Rejected(code)
             if not last:
                 await self._can_restore(project_id, head, doc)
@@ -377,8 +381,6 @@ class Automate:
         with self._saving():
             self.tasks.add(project_id, "return", f"Return to {doc['tag']}", now(),
                            receipt["task_id"], _target=doc["head"], _expected=head)  # fmt: skip
-            memory = self.cycles.memory(project_id)
-            self.cycles.save_memory(project_id, memory | {"pending": [], "reviews": []})
             self.cycles.accept(action_id, request, receipt)
         self.workflow.wake()
         return receipt, True
@@ -427,37 +429,60 @@ class Automate:
     async def clear(self, model: str | None = None, first: bool = False) -> bool:
         """Whether the next step may start, by what the three services say now.
 
-        first is the check before a cycle, which wants a fresh reading of Claude too.
+        Without a model the step takes no tokens. first is the check before a cycle.
         """
         if self.cycles.setting()["pauses"]:
             return False
+        if not (model or first):
+            return True
         await asyncio.gather(self.runner.refresh("gpt"), self.runner.refresh("gemini"))
-        found = self._limits("gpt") + self._limits("gemini")
-        doubtful = self.store.usage()["claude"]["status"] != "known"
-        if not found and (doubtful or ((first or model == "claude") and self._old())):
-            await self._probe()
-            doubtful = False
-        found += [] if doubtful else self._limits("claude")
+        found = self._limits("gpt") + self._limits("gemini") + self._standing()
+        if not found and self._old():
+            reset_at = await self._probe()
+            found = self._limits("claude", reset_at)
         for code, name, reset_at in found:
             self.hold(code, name, None, reset_at)
         return not self.cycles.setting()["pauses"]
 
-    def _limits(self, model: str) -> list[tuple]:
-        """What stands in the way for one account."""
+    def _limits(self, model: str, reset_at: str | None = None) -> list[tuple]:
+        """What stands in the way for one account, by a reading made just now.
+
+        A window whose reset is past still counts then: the service has not renewed it yet.
+        """
         reading = self.store.usage()[model]
         if reading["status"] in ("overage", "sign_in_required"):
             return [(reading["status"], model, None)]
         if reading["status"] == "unknown" or not reading["weekly"]:
             return [("usage_unknown", model, None)]
         found = []
-        weekly, short = (self._window(reading[k]) for k in ("weekly", "five_hour"))
+        weekly, short = reading["weekly"], reading["five_hour"]
         if weekly and weekly["used_percent"] >= CAP:
             found.append(("weekly_cap", model, weekly["reset_at"]))
         if short and short["used_percent"] >= 100:
             found.append(("limit_reached", model, short["reset_at"]))
         elif reading["status"] == "limit_reached" and not found:
-            found.append(("limit_reached", model, None))
+            found.append(("limit_reached", model, reset_at))
         return found
+
+    def _standing(self) -> list[tuple]:
+        """What Claude's saved reading forbids by itself, so that no call is spent on asking."""
+        reading, name = self.store.usage()["claude"], "claude"
+        if reading["status"] == "overage":  # asking would be a paid call, so only after Resume
+            return [] if self.cycles.setting()["verify"] else [("overage", name, None)]
+        if not self.runner.signed_in(name):
+            return [("sign_in_required", name, None)]
+        recent = reading["observed_at"] and until(reading["observed_at"]) > -CHECK
+        weekly, short = (
+            w if w and (until(w["reset_at"]) > 0 if w["reset_at"] else recent) else None
+            for w in (reading["weekly"], reading["five_hour"])
+        )
+        if weekly and weekly["used_percent"] >= CAP:
+            return [("weekly_cap", name, weekly["reset_at"])]
+        if short and short["used_percent"] >= 100:
+            return [("limit_reached", name, short["reset_at"])]
+        if reading["status"] == "limit_reached" and recent:
+            return [("limit_reached", name, None)]
+        return []
 
     @staticmethod
     def _window(window: dict | None) -> dict | None:
@@ -467,14 +492,17 @@ class Automate:
 
     def _old(self) -> bool:
         reading = self.store.usage()["claude"]
-        return until(reading["observed_at"]) < -FRESH or not self._window(reading["weekly"])
+        return (reading["status"] != "known" or until(reading["observed_at"]) < -FRESH
+                or not self._window(reading["weekly"]))  # fmt: skip
 
-    async def _probe(self):
+    async def _probe(self) -> str | None:
+        """Ask Claude. Returns the reset time, if it was turned away with one."""
+        self._set(verify=False)
         if session := self.cycles.session(self.cycles.setting()["session_id"]):
             session["probes"] += 1
             with self._saving():
                 self.cycles.save_session(session)
-        await self.runner.probe()
+        return (await self.runner.probe()).reset_at
 
     async def _recheck(self) -> float | None:
         """Look at the pauses. Returns how long to wait, 0 if there is none any more."""
@@ -581,11 +609,9 @@ class Automate:
             return self.hold(code, None, NOT_TRAINABLE.get(refused.code))
         except DataError as problem:
             return self.hold(problem.code, None, problem.message)
-        if baseline and not await self.clear(first=True):
+        if self._changed() or (baseline and not await self.clear(first=True)) or self._changed():
             return self._set(checking=False)
         setting = self.cycles.setting()
-        if setting["stopping"] or setting["pauses"] or self._blocker():
-            return self._set(checking=False)
         at = now()
         done = self.cycles.of_session(setting["session_id"])
         cycle = fresh(CYCLE) | {
@@ -608,10 +634,16 @@ class Automate:
             memory = self.cycles.memory(project_id)
             self.cycles.save_memory(project_id, memory | {"last_start": at})
             self.cycles.save_setting(
-                setting | {"checking": False, "waiting_on": None, "next_at": moment(HOUR, at)}
-            )
+                setting | {"checking": False, "waiting_on": None, "next_at": moment(HOUR, at),
+                           "cycle_id": cycle["cycle_id"]}
+            )  # fmt: skip
         log.info("cycle=%s %s started", cycle["cycle_id"], cycle["phase"])
         self.workflow.wake()
+
+    def _changed(self) -> bool:
+        """Whether something came up while the coordinator was waiting."""
+        setting = self.cycles.setting()
+        return setting["stopping"] or bool(setting["pauses"]) or self._blocker() is not None
 
     async def _baseline(self, project_id: str, today: dict) -> dict | None:
         """The latest score of the content now on main that a new score can be compared with."""
@@ -784,6 +816,7 @@ class Automate:
         with self._saving():
             self.cycles.save(cycle)
             self.cycles.save_memory(project_id, memory)
+            self.cycles.save_setting(self.cycles.setting() | {"cycle_id": None})
         log.info("cycle=%s %s", cycle["cycle_id"], outcome)
 
     # Off
@@ -843,6 +876,8 @@ class Automate:
             return False
         if run:
             cycle["validation"] = run["validation"]
+        else:
+            cycle["run_id"] = None  # it was never made
         scored = phase == "baseline" and run and run["status"] == "completed"
         self._finish(cycle, "baseline" if scored else "stopped")
         return True
