@@ -151,10 +151,22 @@ class Git:
             self.tree(repo, base)
             return main, base
 
-    def move_branch(self, project, task_id: str, old: str | None, new: str):
+    def move_branch(self, project, task_id: str, old: str | None, new: str, main=None):
         with self.open(project) as repo:
             self.unlock(repo, "refs/heads/task", f"{task_id}.lock")
+            if old and self.rev(repo, branch(task_id)) != new:
+                self._untouched(repo, task_id, main, old)
             self.move(repo, branch(task_id), old, new)
+
+    def untouched(self, project, task_id: str, main: str | None, head: str):
+        """The repo is as this task left it."""
+        with self.open(project) as repo:
+            self._untouched(repo, task_id, main, head)
+
+    def _untouched(self, repo: int, task_id: str, main: str | None, head: str):
+        self.clean(repo)
+        if self.rev(repo, MAIN) != main or self.rev(repo, branch(task_id)) != head:
+            raise Changed("refs")
 
     def files(self, project, commit: str) -> dict[str, tuple[str, bytes]]:
         """path -> (mode, content)"""
@@ -223,9 +235,7 @@ class Git:
 
     def before_merge(self, project, task_id: str, main: str | None, base: str, head: str):
         with self.open(project) as repo:
-            self.clean(repo)
-            if self.rev(repo, MAIN) != main or self.rev(repo, branch(task_id)) != head:
-                raise Changed("refs")
+            self._untouched(repo, task_id, main, head)
             if self.rev(repo, tag(task_id)):
                 raise Changed("tag")
             if self.run(

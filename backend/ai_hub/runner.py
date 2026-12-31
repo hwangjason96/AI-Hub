@@ -170,28 +170,47 @@ class Runner:
         out, err = await self._exec(self.command(cwd, model, state, args), prompt)
         return provider.parse(out, err)
 
-    async def agent(self, model: str, step: str, prompt: str) -> Outcome:
+    async def agent(self, model: str, step: str, prompt: str, system: str = "") -> Outcome:
         """One Barrack call: no chat, no memory, no files, and no retry."""
-        provider = PROVIDERS[model]
-        if not all(login.exists() for login in provider.logins(self.config.home)):
-            return Outcome(code="sign_in_required")
-        role = Role(SYSTEM[step], search=step == "critique")
+        outcome = await self._agent(model, step, prompt, system)
+        if outcome.code == "model_error" and not outcome.worked and not await self._sandboxed():
+            return Outcome(code="sandbox_error")  # not this model's fault
+        return outcome
+
+    async def _sandboxed(self) -> bool:
+        """Whether bubblewrap itself works here."""
+        command = [
+            self.config.bwrap, "--unshare-all", "--ro-bind", "/usr", "/usr",
+            "--symlink", "usr/lib", "/lib", "--proc", "/proc", "--dev", "/dev",
+            "--", "/usr/bin/echo", "ok",
+        ]  # fmt: skip
         try:
-            async with asyncio.timeout(self.config.task_timeout):
-                if model == "gpt":
-                    await self._refresh_catalogue()
-                with self._scratch() as (state, cwd):
+            async with asyncio.timeout(20):
+                return (await self._exec(command))[0] == "ok\n"
+        except (OSError, TimeoutError):
+            return False
+
+    async def _agent(self, model: str, step: str, prompt: str, system: str) -> Outcome:
+        provider = PROVIDERS[model]
+        role = Role(system or SYSTEM[step], search=step == "critique")
+        with self._scratch() as (state, cwd):  # if this fails, the hub has a problem
+            try:
+                if not all(login.exists() for login in provider.logins(self.config.home)):
+                    return Outcome(code="sign_in_required")
+                async with asyncio.timeout(self.config.task_timeout):
+                    if model == "gpt":
+                        await self._refresh_catalogue()
                     args = provider.args(None, self.config.models.get(model), role)
                     out, err = await self._exec(
                         self.command(cwd, model, state, args, role), prompt
                     )
-            outcome = provider.parse(out, err)
-            outcome.worked, outcome.refused = provider.began(out)
-        except TimeoutError:
-            return Outcome(code="timeout", worked=True)
-        except Exception as error:
-            log.error("%s: hub error %s", model, type(error).__name__)
-            return Outcome(code="model_error")
+                outcome = provider.parse(out, err)
+                outcome.worked, outcome.refused = provider.began(out)
+            except TimeoutError:
+                return Outcome(code="timeout", worked=True)
+            except Exception as error:
+                log.error("%s: hub error %s", model, type(error).__name__)
+                return Outcome(code="model_error")
         if outcome.code == "limit_reached" and not outcome.reset_at:
             outcome.reset_at = await self._reset_time(model)
         return outcome

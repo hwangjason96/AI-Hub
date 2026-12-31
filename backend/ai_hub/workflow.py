@@ -3,9 +3,14 @@
 Each turn does one step and saves its result, so a restart repeats at most the step that was
 cut off. Git moves are saved as a journal first and finished from there. Decisions arrive
 through act(), between two awaits of the worker, and are saved with their receipt.
+
+A writing step tries up to three models on one frozen instruction. doc["_work"] says where it is:
+the model whose turn it is, and for an edit outside the layer the vote on it. The instruction and
+a reply that is not dealt with yet are kept as payloads, so neither is asked for twice.
 """
 
 import asyncio
+import json
 import logging
 import tempfile
 import time
@@ -13,17 +18,18 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from . import agents
-from .agents import NAMES, OWNER, Stop, failure
+from .agents import NAMES, WRITERS, ModelFailed, Stop, failure
 from .config import Config
 from .gitwork import Changed, Git, RepoError, Unsafe
 from .runner import Runner
 from .store import Rejected, Store, now
-from .tasks import ACTIONS, MAX_CALLS, TERMINAL, Tasks, allowed, layers_to_fix
+from .tasks import ACTIONS, TERMINAL, Tasks, allowed, layers_to_fix
 from .testbox import SandboxError, TestBox
 
 log = logging.getLogger("ai_hub")
 CHECK_EVERY = 30 * 60
 AFTER = {"compute": "visual", "visual": "tests"}
+OPEN = ("running", "waiting")
 
 
 def later(seconds: float) -> str:
@@ -86,7 +92,7 @@ class Workflow:
         if action not in allowed(doc):
             raise Rejected("action_not_allowed")
         at, before = now(), doc["status"]
-        self._decide(doc, action, at)
+        crossing = self._decide(doc, action, at)
         with db:
             self.store._begin()
             self.tasks.write(doc, at)
@@ -95,19 +101,27 @@ class Workflow:
                 (action_id, task_id, version, action, doc["version"], at),
             )
             self.tasks.note(task_id, at, "decision", action=action, head=doc["head"])
+            if crossing:
+                self.tasks.note(task_id, at, "crossing", **crossing)
         if doc["status"] == "cancelling" and before in ("running", "waiting_reset") and self.job:
             self.job.cancel()
         self.wake()
         return {"task_id": task_id, "version": doc["version"]}, True
 
-    def _decide(self, doc: dict, action: str, at: str):
+    def _decide(self, doc: dict, action: str, at: str) -> dict | None:
+        """Apply a decision. Returns the log entry of a vote it cut short, if any."""
+        crossing = None
         if action == "start":
             doc["status"] = "queued"
         elif action == "cancel" and doc["status"] in ("not_started", "queued"):
             doc["status"] = "cancelled"
         elif action in ("cancel", "reject", "discard"):
             doc["_outcome"] = {"cancel": "cancelled", "reject": "rejected"}.get(action, "discarded")
-            self._close(doc, "cancelled" if action == "cancel" else "completed", at)
+            crossing = self._abandon(doc)
+            for record in doc["steps"] if action == "cancel" else doc["steps"][-1:]:
+                if record["status"] in OPEN:
+                    done = "cancelled" if action == "cancel" else "completed"
+                    record.update(status=done, finished_at=at, error=None, head=doc["head"])
             doc["status"], doc["error"] = "cancelling", None
         elif action == "wait":
             doc["status"] = "waiting_reset"
@@ -128,6 +142,7 @@ class Workflow:
                 doc["step"] = "merge"
             doc["error"] = None  # resume keeps its step
             doc["status"] = "running"
+        return crossing
 
     # The worker
 
@@ -228,38 +243,83 @@ class Workflow:
         doc = self.tasks.load(task_id)
         if doc["status"] in TERMINAL:
             return
-        error = failure(stop.code, stop.model, stop.message)
-        last = doc["steps"][-1] if doc["steps"] else None
-        if not last or last["status"] not in ("running", "waiting"):
-            self._open(doc, stop.model)
-        self._close(doc, "failed", now(), error)
+        error, at = failure(stop.code, stop.model, stop.message), now()
+        crossing = self._abandon(doc)
+        writer = self._writer(doc)
+        if writer and writer["status"] in OPEN and crossing:
+            writer.update(status="cancelled", finished_at=at)  # the vote failed, not its edit
+        elif writer and writer["status"] in OPEN:
+            writer.update(status="failed", finished_at=at, error=error)
+        if not writer or crossing:
+            if not doc["steps"] or doc["steps"][-1]["status"] not in OPEN:
+                self._open(doc, None if crossing else stop.model)
+            self._close(doc, "failed", at, error)
         doc["status"], doc["error"] = "failed", error
         doc["_journal"] = None
-        self._save(doc, "failed", code=stop.code)
+        self._save(doc, "failed", crossing=crossing, code=stop.code)
 
     # Saving
 
-    def _save(self, doc: dict, kind: str | None = None, **data):
+    CLEAR = {"instruction": None, "ballot": None, "reply": None}
+
+    def _save(self, doc: dict, kind: str | None = None, texts=None, crossing=None, **data):
+        """One transaction: the document, its log entries and its private texts."""
         at = now()
+        if doc["status"] in TERMINAL:
+            texts = self.CLEAR
         with self.store.db:
             self.store._begin()
             self.tasks.write(doc, at)
+            self.tasks.keep(doc["task_id"], **(texts or {}))
+            if crossing:
+                self.tasks.note(doc["task_id"], at, "crossing", **crossing)
             if kind:
                 self.tasks.note(doc["task_id"], at, kind, step=doc["step"], round=doc["round"],
                                 head=doc["head"], **data)  # fmt: skip
 
     def _open(self, doc: dict, model: str | None, status: str = "running"):
         """Append the record of an attempt at the current step."""
-        at = now()
-        self._close(doc, "interrupted", at)
+        at, writer = now(), self._writer(doc)
+        if not (writer and doc["steps"][-1] is writer):  # a writer waits while others vote
+            self._close(doc, "interrupted", at)
         doc["steps"].append({
             "step": doc["step"], "round": doc["round"], "model": model, "status": status,
             "started_at": at, "finished_at": None, "head": doc["head"], "error": None,
+            "crossing": None, "vote": None,
+            "proposal": doc["_work"]["writer"] if doc["step"] == "vote" else None,
         })  # fmt: skip
 
     @staticmethod
+    def _writer(doc: dict) -> dict | None:
+        """The record of the writer whose edit is or was voted on in this attempt."""
+        index = (doc.get("_work") or {}).get("writer")
+        return None if index is None else doc["steps"][index]
+
+    def _abandon(self, doc: dict) -> dict | None:
+        """Cancel a vote that is still open. Returns its log entry."""
+        writer = self._writer(doc)
+        if not writer or writer["crossing"]["status"] != "pending":
+            return None
+        return self._settle(doc, "cancelled")
+
+    def _settle(self, doc: dict, status: str) -> dict:
+        """End a vote. Returns its log entry."""
+        work, writer = doc["_work"], self._writer(doc)
+        writer["crossing"]["status"] = status
+        cast = {
+            s["model"]: {"vote": s["vote"], "error": s["error"]}
+            for s in doc["steps"]
+            if s.get("proposal") == work["writer"] and s["status"] in ("completed", "failed")
+        }
+        return {
+            **writer["crossing"], "round": doc["round"], "layer": work["layer"],
+            "writer": writer["model"],
+            "votes": [{"model": m, "called": m in cast} | cast.get(m, {}) for m in work["voters"]],
+        }  # fmt: skip
+
+    @staticmethod
     def _close(doc: dict, status: str, at: str, error: dict | None = None):
-        if doc["steps"] and doc["steps"][-1]["status"] in ("running", "waiting"):
+        if doc["steps"] and doc["steps"][-1]["status"] in OPEN:
             doc["steps"][-1].update(status=status, finished_at=at, error=error, head=doc["head"])
 
     def _project(self, doc: dict) -> tuple[dict, tuple[str, str]]:
@@ -300,14 +360,19 @@ class Workflow:
             log.info("task=%s merged", task_id)
             return
         await self._thread(
-            self.git.move_branch, project, task_id, journal["old"], journal["new"]
+            self.git.move_branch, project, task_id, journal["old"], journal["new"], doc["_main"]
         )
         doc["_journal"] = None
         if journal["op"] == "advance":
             doc["head"], doc["diff"] = journal["new"], journal["diff"]
-            self._close(doc, "completed", now())
-            doc["step"] = AFTER[doc["step"]]
-            self._save(doc, "committed")
+            record = self._writer(doc) or doc["steps"][-1]
+            record.update(status="completed", finished_at=now(), error=None, head=doc["head"])
+            if doc["step"] == "compute" and record.get("crossing"):
+                doc["_crossed"] = doc["round"]
+            if record["model"] == "gemini":
+                doc["_gemini_wrote"] = True
+            doc["step"], doc["_work"] = AFTER[doc["step"]], None
+            self._save(doc, "committed", texts=self.CLEAR, model=record["model"])
         else:
             self.tasks.save(doc, now(), visible=False)
 
@@ -321,20 +386,33 @@ class Workflow:
 
     # Model calls
 
-    async def _ask(self, doc: dict, model: str) -> tuple[dict, str | None]:
-        """Returns the current document and the reply, or None if the task is paused."""
-        step = doc["step"]
+    async def _instruction(self, doc: dict) -> str:
         row, project = self._project(doc)
         files = await self._thread(self.git.files, project, doc["head"])
         env = agents.environment(self.box.packages(), self.config.python)
-        text = agents.instruction(step, doc, row, agents.snapshot(files), env)
-        if doc["calls"] >= MAX_CALLS:
-            raise Stop("call_limit", model)
+        return agents.instruction(doc["step"], doc, row, agents.snapshot(files), env)
+
+    @staticmethod
+    def _no_calls(doc: dict, model: str) -> Stop:
+        return Stop("call_limit", model,
+                    f"This task has used its {doc['call_limit']} model calls.")  # fmt: skip
+
+    async def _ask(
+        self, doc: dict, model: str, text: str | None = None, system: str = "", keep=False
+    ) -> tuple[dict, str | None]:
+        """Returns the current document and the reply, or None if the task is paused.
+
+        With keep, the reply is also saved, to be dealt with after a restart.
+        """
+        step = doc["step"]
+        text = text or await self._instruction(doc)
+        if doc["calls"] >= doc["call_limit"]:
+            raise self._no_calls(doc, model)
         self._open(doc, model)
         doc["calls"] += 1
         self._save(doc)
         began = time.monotonic()
-        outcome = await self.runner.agent(model, step, text)
+        outcome = await self.runner.agent(model, step, text, system)
         seconds = round(time.monotonic() - began, 1)
         code = outcome.code
         if outcome.refused and code in ("", "model_error"):
@@ -348,13 +426,18 @@ class Workflow:
         if code in ("limit_reached", "sign_in_required"):
             if not outcome.worked:
                 doc["calls"] -= 1  # turned away before any work
-            if doc["calls"] >= MAX_CALLS:
-                raise Stop("call_limit", model)
+            if doc["calls"] >= doc["call_limit"]:
+                raise self._no_calls(doc, model)
             self._pause(doc, model, code, outcome.reset_at)
             return doc, None
+        if code == "sandbox_error":
+            raise Stop(code)
         if code:
-            raise Stop(code, model)
+            raise ModelFailed(code, model, agents.refusal(outcome.text or "", model)
+                              if code == "refused" else None)  # fmt: skip
         doc["_waits"] = False
+        if keep:
+            self.tasks.save(doc, now(), visible=False, reply=outcome.text)
         return doc, outcome.text
 
     def _pause(self, doc: dict, model: str, code: str, reset_at: str | None):
@@ -414,38 +497,142 @@ class Workflow:
         await self._write(doc)
 
     async def _write(self, doc: dict):
-        layer = doc["step"]
-        model = OWNER[layer]
-        wanted = (
-            any(f["layer"] == layer for f in doc["_findings"])
-            if doc["round"]
-            else doc["plan"][layer]
-        )
-        if not wanted:
-            self._open(doc, None)
-            self._close(doc, "skipped", now())
-            doc["step"] = AFTER[layer]
-            self._save(doc)
-            return
-        doc, reply = await self._ask(doc, model)
-        if reply is None:
-            return
+        """One move in a writing step: skip it, ask its next writer, or deal with a reply."""
+        layer, task_id = doc["step"], doc["task_id"]
+        work = doc.get("_work")
+        if not work:
+            wanted = (
+                any(f["layer"] == layer for f in doc["_findings"])
+                if doc["round"]
+                else doc["plan"][layer]
+            )
+            if not wanted:
+                self._open(doc, None)
+                self._close(doc, "skipped", now())
+                doc["step"] = AFTER[layer]
+                self._save(doc)
+                return
+            frozen = {"system": agents.SYSTEM[layer], "text": await self._instruction(doc)}
+            work = doc["_work"] = {"layer": layer, "model": WRITERS[layer][0], "crossed": False}
+            self.tasks.save(doc, now(), visible=False, instruction=json.dumps(frozen))
+
+        model = work["model"]
         _, project = self._project(doc)
+        reply = self.tasks.payload(task_id, "reply")
+        if reply is None:
+            frozen = json.loads(self.tasks.payload(task_id, "instruction"))
+            await self._thread(self.git.untouched, project, task_id, doc["_main"], doc["head"])
+            try:
+                doc, reply = await self._ask(doc, model, **frozen, keep=True)
+            except ModelFailed as stop:
+                self._hand_over(self.tasks.load(task_id), stop)
+                return
+            if reply is None:
+                return
+            work = doc["_work"]
+
         head = doc["head"]
         files = await self._thread(self.git.files, project, head)
-        edits = agents.read_edits(reply, layer, files)
-        after = {p: f for p, f in files.items() if edits.get(p, "") is not None}
-        after |= {p: ("", t.encode()) for p, t in edits.items() if t is not None}
-        agents.snapshot(after)
+        try:
+            edits, outside, reason = agents.read_edits(
+                reply, layer, files, model,
+                may_be_empty=layer == "visual" and doc.get("_crossed") == doc["round"],
+            )  # fmt: skip
+            after = {p: f for p, f in files.items() if edits.get(p, "") is not None}
+            after |= {p: ("", t.encode()) for p, t in edits.items() if t is not None}
+            agents.snapshot(after)
+        except Stop as stop:
+            self._hand_over(doc, Stop(stop.code, model, stop.message))
+            return
+        if not edits:  # an earlier crossing already did this work
+            self._close(doc, "completed", now())
+            doc["step"], doc["_work"] = AFTER[layer], None
+            self._save(doc, "nothing_to_do", texts=self.CLEAR)
+            return
         title = f"{NAMES[model]}: {layer} layer" + (f", fix {doc['round']}" if doc["round"] else "")
         commit = await self._thread(
-            self.git.commit, project, head, edits, f"{title}\n\nTask: {doc['task_id']}"
+            self.git.commit, project, head, edits, f"{title}\n\nTask: {task_id}"
         )
         diff = await self._thread(self.git.diff, project, doc["base"], commit)
         if len(diff.encode()) > agents.MAX_DIFF:
-            raise Stop("context_limit", model)
+            self._hand_over(doc, Stop("context_limit", model))
+            return
+        if outside and work.get("writer") is None:
+            try:
+                ballot = agents.ballot(doc, model, agents.snapshot(files), edits, outside, reason)
+            except Stop as stop:
+                self._hand_over(doc, Stop(stop.code, model, stop.message))
+                return
+            if work["crossed"]:
+                self._hand_over(doc, Stop("layer_violation", model, "Permission to change files "
+                                "outside this layer was already asked for once."))  # fmt: skip
+                return
+            self._call_vote(doc, outside, reason, ballot)
+            return
         doc["_journal"] = {"op": "advance", "old": head, "new": commit, "diff": diff}
         self.tasks.save(doc, now(), visible=False)
+
+    def _hand_over(self, doc: dict, stop: Stop, crossing: dict | None = None):
+        """A writer's edit failed as a whole. Give the same request to the next model."""
+        work, at = doc["_work"], now()
+        record = self._writer(doc) or doc["steps"][-1]
+        error = failure(stop.code, stop.model, stop.message)
+        record.update(status="failed", finished_at=at, error=error, head=doc["head"])
+        doc["step"], doc["_waits"] = work["layer"], False
+        order = WRITERS[work["layer"]]
+        following = order[order.index(work["model"]) + 1 :]
+        if following:
+            doc["_work"] = {k: work[k] for k in ("layer", "crossed")} | {"model": following[0]}
+            doc["call_limit"] += 1
+            self._save(doc, "handoff", texts={"reply": None, "ballot": None}, crossing=crossing,
+                       code=stop.code, writer=work["model"], to=following[0])  # fmt: skip
+        else:
+            doc["_work"] = None
+            doc["status"], doc["error"] = "failed", failure("all_writers_failed", None)
+            self._save(doc, "failed", crossing=crossing, code=stop.code, writer=work["model"])
+        log.info("task=%s %s by %s failed: %s", doc["task_id"], doc["step"], work["model"], stop.code)
+
+    def _call_vote(self, doc: dict, outside: list[str], reason: str, ballot: str):
+        work = doc["_work"]
+        work |= {"crossed": True, "writer": len(doc["steps"]) - 1, "voter": 0,
+                 "voters": [m for m in agents.VOTERS if m != work["model"]]}  # fmt: skip
+        self._writer(doc).update(status="waiting", crossing={
+            "reason": reason, "paths": outside, "head": doc["head"], "status": "pending"})  # fmt: skip
+        doc["step"] = "vote"
+        doc["call_limit"] += 1
+        frozen = {"system": agents.SYSTEM["vote"], "text": ballot}
+        self._save(doc, "vote", texts={"ballot": json.dumps(frozen)}, paths=outside)
+
+    async def _do_vote(self, doc: dict):
+        work, task_id = doc["_work"], doc["task_id"]
+        model = work["voters"][work["voter"]]
+        _, project = self._project(doc)
+        await self._thread(self.git.untouched, project, task_id, doc["_main"], doc["head"])
+        frozen = json.loads(self.tasks.payload(task_id, "ballot"))
+        try:
+            doc, reply = await self._ask(doc, model, **frozen)
+            if reply is None:
+                return
+            vote = agents.read_vote(reply, model)
+        except Stop as stop:
+            if stop.code in ("call_limit", "sandbox_error"):
+                raise
+            doc, vote = self.tasks.load(task_id), None
+            self._close(doc, "failed", now(), failure(stop.code, model, stop.message))
+        else:
+            self._close(doc, "completed", now())
+            doc["steps"][-1]["vote"] = vote
+        work = doc["_work"]
+        if not vote or vote["vote"] == "no":
+            denied = Stop("crossing_denied", work["model"])
+            self._hand_over(doc, denied, self._settle(doc, "denied"))
+        elif work["voter"] == 0:
+            work["voter"] = 1
+            doc["call_limit"] += 1
+            self._save(doc)
+        else:  # the saved reply is now applied, and nothing else
+            doc["step"] = work["layer"]
+            self._save(doc, crossing=self._settle(doc, "approved"))
 
     async def _do_tests(self, doc: dict):
         self._open(doc, None)
@@ -463,10 +650,11 @@ class Workflow:
         self._save(doc, "tests", result=doc["tests"])
 
     async def _do_audit(self, doc: dict):
-        doc, reply = await self._ask(doc, "gemini")
+        model = "claude" if doc.get("_gemini_wrote") else "gemini"  # nobody audits their own work
+        doc, reply = await self._ask(doc, model)
         if reply is None:
             return
-        audit = agents.read_audit(reply, doc["tests"]["status"] != "passed")
+        audit = agents.read_audit(reply, doc["tests"]["status"] != "passed", model)
         doc["audit"] = {**audit, "head": doc["head"]}
         self._close(doc, "completed", now())
         doc["step"], doc["status"] = "review", "awaiting_review"

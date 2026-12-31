@@ -9,16 +9,18 @@ import uuid
 
 TERMINAL = {"merged", "rejected", "discarded", "cancelled", "failed"}
 WAITING_FOR_SLOT = {"not_started", "queued"}
-MAX_CALLS = 11
+CALLS = 11  # before any handoff or vote adds to it
 MAX_ROUNDS = 2
 ACTIONS = ("start", "cancel", "approve", "reject", "fix", "merge", "discard", "wait", "resume")
 
 COLUMNS = ("task_id", "project_id", "type", "text", "status", "created_at", "updated_at", "version")
 EMPTY = {
-    "step": None, "round": 0, "calls": 0, "steps": [], "waiting_on": None, "plan": None,
+    "step": None, "round": 0, "calls": 0, "call_limit": CALLS, "steps": [], "waiting_on": None, "plan": None,
     "critique": None, "base": None, "head": None, "diff": None, "tests": None, "audit": None,
     "tag": None, "error": None,
 }  # fmt: skip
+
+RECORD = {"crossing": None, "proposal": None, "vote": None}  # added in Stage 4
 
 TABLES = """
 -- Decisions already accepted, for replays.
@@ -36,6 +38,12 @@ CREATE TABLE IF NOT EXISTS task_log (
     at TEXT NOT NULL,
     kind TEXT NOT NULL,
     data TEXT NOT NULL);
+-- Large private texts of the current writing step: its frozen instructions and saved reply.
+CREATE TABLE IF NOT EXISTS payloads (
+    task_id TEXT NOT NULL REFERENCES tasks,
+    name TEXT NOT NULL,
+    text TEXT NOT NULL,
+    PRIMARY KEY (task_id, name));
 """
 
 
@@ -64,7 +72,7 @@ def allowed(doc: dict) -> list[str]:
     actions, head = [], doc["head"]
     tests, audit = doc["tests"] or {}, doc["audit"] or {}
     layers = layers_to_fix(doc)
-    if layers and doc["round"] < MAX_ROUNDS and doc["calls"] + len(layers) + 1 <= MAX_CALLS:
+    if layers and doc["round"] < MAX_ROUNDS and doc["calls"] + len(layers) + 1 <= doc["call_limit"]:
         actions.append("fix")
     if (
         doc["diff"]
@@ -122,9 +130,28 @@ class Tasks:
     @staticmethod
     def public(doc: dict) -> dict:
         shown = {k: v for k, v in doc.items() if not k.startswith("_")}
+        shown["steps"] = [RECORD | s for s in doc["steps"]]
         return shown | {"actions": allowed(doc)}
 
+    def payload(self, task_id: str, name: str) -> str | None:
+        row = self.db.execute(
+            "SELECT text FROM payloads WHERE task_id = ? AND name = ?", (task_id, name)
+        ).fetchone()
+        return row and row[0]
+
     # The functions below run inside the caller's transaction.
+
+    def keep(self, task_id: str, **texts: str | None):
+        """Store private texts. None removes one."""
+        for name, text in texts.items():
+            if text is None:
+                self.db.execute(
+                    "DELETE FROM payloads WHERE task_id = ? AND name = ?", (task_id, name)
+                )
+            else:
+                self.db.execute(
+                    "INSERT OR REPLACE INTO payloads VALUES (?, ?, ?)", (task_id, name, text)
+                )
 
     def add(self, project_id: str, kind: str, text: str, now: str, task_id=None) -> dict:
         task_id = task_id or str(uuid.uuid4())
@@ -178,9 +205,10 @@ class Tasks:
 
     # Whole transactions
 
-    def save(self, doc: dict, now: str, visible: bool = True):
+    def save(self, doc: dict, now: str, visible: bool = True, **texts: str | None):
         with self.db:
             self.store._begin()
+            self.keep(doc["task_id"], **texts)
             if visible:
                 self.write(doc, now)
             else:

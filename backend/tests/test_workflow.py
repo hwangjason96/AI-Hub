@@ -65,7 +65,7 @@ class TaskCase(ProjectCase):
             flow.box.run = run
         self.hub.runner.agent = self.agent
 
-    async def agent(self, model, step, prompt):
+    async def agent(self, model, step, prompt, system=""):
         self.asked.append((model, step, prompt))
         self.turns[step] += 1
         n = self.turns[step]
@@ -73,8 +73,9 @@ class TaskCase(ProjectCase):
             "plan": json.dumps(PLAN), "critique": "fine",
             "compute": files(model__py=f"V = {n}\n"),
             "visual": files(frontend_S_index__html=f"<p>{n}</p>\n"), "audit": audit(),
+            "vote": '{"vote":"yes","reason":"needed"}',
         }  # fmt: skip
-        replies = self.script.get(step) or [default[step]]
+        replies = self.script.get((model, step)) or self.script.get(step) or [default[step]]
         reply = replies.pop(0) if len(replies) > 1 else replies[0]
         if callable(reply):
             reply = await reply()
@@ -176,7 +177,7 @@ class FlowTest(TaskCase):
         self.assertEqual(project["current_task"], doc)
         self.assertEqual(set(doc), {
             "task_id", "project_id", "type", "text", "created_at", "updated_at", "version",
-            "status", "step", "round", "calls", "steps", "waiting_on", "actions", "plan",
+            "status", "step", "round", "calls", "call_limit", "steps", "waiting_on", "actions", "plan",
             "critique", "base", "head", "diff", "tests", "audit", "tag", "error"})  # fmt: skip
         self.assertEqual([(m, s) for m, s, _ in self.asked[:5]], [
             ("gpt", "plan"), ("gemini", "critique"), ("claude", "compute"), ("gpt", "visual"),
@@ -200,9 +201,12 @@ class FlowTest(TaskCase):
                 project_id, task_id = await self.project(name)
                 await self.do(await self.until(task_id, "awaiting_approval"), "approve")
                 doc = await self.until(task_id, "failed")
-                self.assertEqual(doc["error"]["code"], code)
-                self.assertIn(who, doc["error"]["message"])
-                self.assertEqual(doc["steps"][-1]["error"], doc["error"])
+                self.assertEqual((doc["error"]["code"], doc["error"]["model"]),
+                                 ("all_writers_failed", None))  # fmt: skip
+                tries = [s for s in doc["steps"] if s["step"] == step]
+                self.assertEqual({t["error"]["code"] for t in tries}, {code})
+                self.assertEqual(len(tries), 3)
+                self.assertIn("no" if code == "refused" else who, tries[0]["error"]["message"])
                 # The whole turn is refused. Only the earlier, accepted commit remains.
                 self.assertNotIn("hacked", doc["diff"])
                 self.assertEqual(self.rev(f"task/{task_id}", name), doc["head"])
@@ -690,9 +694,7 @@ class RestartTest(TaskCase):
                 self.assertEqual(self.rev(f"merge/{task_id}", name), done["head"])
                 self.assertNotIn(f"refs/heads/task/{task_id}", self.refs(name))
                 self.assertTidy(name)
-                # Only a reply lost before it was saved is asked for again.
-                repeated = 1 if method == "commit" else 0
-                self.assertEqual((len(self.asked), done["calls"]), (5 + repeated,) * 2)
+                self.assertEqual((len(self.asked), done["calls"]), (5, 5))
                 commits = self.git(name, "rev-list", "--count",
                                    f"{done['base']}..main").stdout  # fmt: skip
                 self.assertEqual(int(commits), 2)
@@ -924,8 +926,12 @@ class CliTest(TaskCase):
                 self.assertEqual((await self.until(task_id, "failed"))["error"]["code"], code)
 
     async def test_a_cli_that_cannot_start_is_a_model_error(self):
-        async def broken(*_):
-            raise PermissionError
+        real = self.hub.runner._exec
+
+        async def broken(command, text=""):
+            if "/opt/cli" in command:
+                raise PermissionError
+            return await real(command, text)
 
         self.hub.runner._exec = broken
         _, task_id = await self.project()
@@ -979,7 +985,7 @@ class ReplyTest(unittest.TestCase):
 
         def read(*items, layer="compute"):
             reply = json.dumps({"files": [{"path": p, "text": t} for p, t in items]})
-            return agents.read_edits(reply, layer, have)
+            return agents.read_edits(reply, layer, have, agents.OWNER[layer])[0]
 
         self.assertEqual(read(("a.py", None), ("c/a.py", "")), {"a.py": None, "c/a.py": ""})
         self.assertEqual(read(("a.py", None), ("a.py/x", "1"))["a.py/x"], "1")

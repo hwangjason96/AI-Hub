@@ -95,3 +95,15 @@ during a task, the task stops and your files stay as they are. A failed task kee
 **Project tests** run in bubblewrap without network, logins, GPU or your files. systemd limits them
 to 64 processes. This Pi's kernel has memory control switched off, so the hub adds up memory every
 second and stops a job above 2 GiB. A short spike can pass that.
+
+**Fallback.** A writing step freezes its instruction, then tries its owner, the other writer and
+Gemini until one edit is accepted. A failed edit never moved a ref, so the next model starts from
+the same clean commit. Only what a model did or returned moves on: limits and sign-ins pause, and
+trouble with the repo, the sandbox or the hub stops the task. When a call fails before any work,
+the hub runs an empty sandbox to tell a broken CLI from a broken sandbox. Once Gemini has written a
+commit, Claude does that task's audits.
+
+**Layer crossing.** A writer may add a reason and files of the other layer. The hub checks the
+whole edit, then asks the other two models. Two yes votes allow that saved edit and nothing else.
+The instruction, the ballot and an unhandled reply are kept in the `payloads` table until the step
+ends, so a restart repeats no answered call.

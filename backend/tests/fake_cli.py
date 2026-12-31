@@ -139,6 +139,8 @@ if step := re.match(r"Step: (\w+)", prompt):  # a Barrack call, answered with a 
             {"severity": "minor", "layer": "visual", "path": "frontend/index.html",
              "message": "Plain page.", "fix": None}]}),
     }[step[1]]
+    if "refuse" in todo:
+        text = json.dumps({"refused": "Cannot make this edit."})
     if (home / "probe-barrack").exists() or "PROBE-BARRACK" in prompt:
         print(json.dumps(look()), file=sys.stderr)
 if "blank" in todo:

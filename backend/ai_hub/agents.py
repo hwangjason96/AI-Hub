@@ -17,6 +17,10 @@ MAX_CONTENT = 128 * KIB
 MAX_EDITS = 32
 
 OWNER = {"compute": "claude", "visual": "gpt"}
+WRITERS = {"compute": ("claude", "gpt", "gemini"), "visual": ("gpt", "claude", "gemini")}
+VOTERS = ("claude", "gpt", "gemini")
+MAX_REASON = 1000
+MAX_REFUSAL = 500
 NAMES = {"claude": "Claude", "gpt": "GPT", "gemini": "Gemini"}
 
 MESSAGES = {
@@ -31,9 +35,11 @@ MESSAGES = {
     "unsafe_path": "{name} tried to use a path or file type that is not allowed.",
     "repo_changed": "The project's repo was changed outside this task.",
     "repo_error": "A Git operation on the project's repo failed.",
-    "sandbox_error": "The test sandbox could not run.",
-    "call_limit": "This task has used its 11 model calls.",
+    "sandbox_error": "The sandbox could not run.",
+    "call_limit": "This task has used all its model calls.",
     "internal_error": "The hub had a problem with this task.",
+    "crossing_denied": "{name} was not allowed to change files outside its layer.",
+    "all_writers_failed": "All three models failed to make this edit.",
 }
 
 
@@ -43,6 +49,10 @@ class Stop(Exception):
     def __init__(self, code: str, model: str | None = None, message: str | None = None):
         super().__init__(code)
         self.code, self.model, self.message = code, model, message
+
+
+class ModelFailed(Stop):
+    """What one model did or returned. A writing step moves on to the next model."""
 
 
 def failure(code: str, model: str | None, message: str | None = None, reset_at=None) -> dict:
@@ -72,20 +82,28 @@ SYSTEM = {
     "return files as data. " + JSON_RULE,
     "visual": "You write the visual layer of a neural network project. You have no tools and "
     "return files as data. " + JSON_RULE,
+    "vote": "You decide whether another model may edit outside its layer of a neural network "
+    "project. You have no tools. " + JSON_RULE,
     "audit": "You audit changes to a neural network project. You have no tools. " + JSON_RULE,
 }  # fmt: skip
 
 LAYERS = (
     "The project has two layers. GPT owns the visual layer: every path below frontend/. Claude "
-    "owns the compute layer: every other path (model, data, training, back end, tests). The hub "
-    "rejects a whole reply that touches the other layer."
+    "owns the compute layer: every other path (model, data, training, back end, tests). If an "
+    "owner cannot do its step, another model does it under the same rules. The hub rejects a "
+    "whole reply that touches the other layer without permission."
 )
 FORMAT = f"""Reply format: {{"files":[{{"path":"dir/name.py","text":"complete new content"}}]}}
 - Give the complete content of every file you create or change. "text":null deletes a file. A
   rename is a delete and an add. Leave out unchanged files.
 - UTF-8 text only, at most {MAX_FILE // KIB} KiB per file, {MAX_CONTENT // KIB} KiB in total and
   {MAX_EDITS} files. Paths are relative to the repo root. No links, no Git files.
-- You must make at least one real change."""
+- You must make at least one real change.
+- Stay in this step's layer. Only if the change cannot work otherwise, also include the files of the
+  other layer and add "crossing":"why this is needed" beside "files". The two other models must then
+  agree to that exact edit, or your whole reply is rejected."""
+DONE = """The compute step already changed frontend/ in this round, with permission. If that
+completes the visual work, reply {"files":[]}."""
 
 
 def environment(packages: dict[str, str], python: str) -> str:
@@ -176,6 +194,8 @@ def instruction(step: str, doc: dict, project: dict, source: str, env: str) -> s
                 "where it is right, and keep to the api."
             )
         parts.append(FORMAT)
+        if step == "visual" and doc.get("_crossed") == doc["round"]:
+            parts.append(DONE)
     elif step == "audit":
         parts += [
             data("diff", doc["diff"]), data("tests", doc["tests"]),
@@ -188,10 +208,37 @@ def instruction(step: str, doc: dict, project: dict, source: str, env: str) -> s
             "- If tests failed, give at least one blocking finding for the layer that must fix it.\n"
             "- path must belong to the finding's layer. findings may be empty.",
         ]  # fmt: skip
+    return bounded(parts)
+
+
+def bounded(parts: list[str]) -> str:
     text = "\n\n".join(parts)
     if len(text.encode()) > MAX_INSTRUCTION:
         raise Stop("context_limit")
     return text
+
+
+def ballot(doc: dict, model: str, source: str, edits: dict, outside: list, reason: str) -> str:
+    """What both other models are asked before an edit outside the layer is applied."""
+    layer = doc["step"]
+    parts = [
+        "Step: vote", LAYERS, DATA_RULE, data("request", doc["text"]), data("plan", doc["plan"]),
+        data("critique", doc["critique"]), data("source", source),
+    ]  # fmt: skip
+    if doc["round"]:
+        findings = [f for f in doc["_findings"] if f["layer"] == layer]
+        parts += [data("tests", doc["_tests"]), data("findings", findings)]
+    proposed = [{"path": p, "text": t} for p, t in edits.items()]
+    parts += [
+        data("proposed edit", proposed), data("paths outside the layer", outside),
+        data("reason", reason),
+        f"{NAMES[model]} is writing the {layer} layer and asks to make this one edit, which also "
+        "changes the paths outside that layer. Vote yes only if those changes are needed for the "
+        "request, belong in the same edit and look correct. Otherwise vote no: the whole edit is "
+        "then rejected and another model tries. Reply format: "
+        f'{{"vote":"yes" or "no","reason":"..."}} with a reason of at most {MAX_REASON} characters.',
+    ]  # fmt: skip
+    return bounded(parts)
 
 
 # Replies
@@ -227,8 +274,22 @@ def parse(reply: str, model: str) -> dict:
     if not isinstance(value, dict):
         raise Stop("invalid_output", model)
     if set(value) == {"refused"} and is_text(value["refused"]):
-        raise Stop("refused", model)
+        raise Stop("refused", model, readable(value["refused"]))
     return value
+
+
+def readable(text: str) -> str | None:
+    kept = "".join(c for c in " ".join(text.split()) if c.isprintable())
+    return kept[:MAX_REFUSAL].strip() or None
+
+
+def refusal(reply: str, model: str) -> str | None:
+    """The reason in a structured refusal, if the reply is one."""
+    try:
+        parse(reply, model)
+    except Stop as stop:
+        return stop.message
+    return None
 
 
 def need(condition, model: str):
@@ -271,13 +332,24 @@ def layer_of(path: str) -> str:
     return "visual" if path.startswith("frontend/") else "compute"
 
 
-def read_edits(reply: str, layer: str, files: dict[str, tuple[str, bytes]]) -> dict:
-    """path -> new text, or None to delete. Every rule is checked before anything is applied."""
-    model = OWNER[layer]
+def read_vote(reply: str, model: str) -> dict:
+    vote = parse(reply, model)
+    need(set(vote) == {"vote", "reason"} and vote["vote"] in ("yes", "no"), model)
+    need(is_text(vote["reason"]) and len(vote["reason"]) <= MAX_REASON, model)
+    return vote
+
+
+def read_edits(
+    reply: str, layer: str, files: dict[str, tuple[str, bytes]], model: str, may_be_empty=False
+) -> tuple[dict, list[str], str | None]:
+    """The edits (path -> new text, or None to delete), the paths outside the layer and the
+    reason for those. Every rule is checked before anything is applied."""
     value = parse(reply, model)
-    need(set(value) == {"files"} and isinstance(value["files"], list), model)
-    items = value["files"]
-    need(0 < len(items) <= MAX_EDITS, model)
+    need({"files"} <= set(value) <= {"files", "crossing"}, model)
+    need(isinstance(value["files"], list), model)
+    items, reason = value["files"], value.get("crossing")
+    if "crossing" in value:
+        need(is_text(reason) and len(reason) <= MAX_REASON, model)
     for item in items:
         need(isinstance(item, dict) and set(item) == {"path", "text"}, model)
         need(is_text(item["path"], blank=True), model)
@@ -288,11 +360,13 @@ def read_edits(reply: str, layer: str, files: dict[str, tuple[str, bytes]]) -> d
             raise Stop("unsafe_path", model)
         if path in files and as_text(files[path][1]) is None:
             raise Stop("unsafe_path", model, f"{NAMES[model]} tried to change a binary file.")
-    for item in items:
-        if layer_of(item["path"]) != layer:
-            raise Stop(
-                "layer_violation", model, f"{NAMES[model]} tried to change {shown(item['path'])}."
-            )
+    outside = [item["path"] for item in items if layer_of(item["path"]) != layer]
+    if outside and not reason:
+        raise Stop("layer_violation", model, f"{NAMES[model]} tried to change {shown(outside[0])}.")
+    need(bool(outside) == bool(reason), model)
+    if not items and may_be_empty:
+        return {}, [], None
+    need(len(items) <= MAX_EDITS, model)
     edits = {item["path"]: item["text"] for item in items}
     need(len(edits) == len(items), model)
     sizes = [len(text.encode()) for text in edits.values() if text is not None]
@@ -303,25 +377,25 @@ def read_edits(reply: str, layer: str, files: dict[str, tuple[str, bytes]]) -> d
     for path in after:
         parts = path.split("/")
         need(not any("/".join(parts[:i]) in after for i in range(1, len(parts))), model)
-    need(any(t is None or t.encode() != files.get(p, ("", None))[1] for p, t in edits.items()),
-         model)  # fmt: skip
-    return edits
+    changed = {p for p, t in edits.items() if t is None or t.encode() != files.get(p, ("", None))[1]}
+    need(changed and changed >= set(outside), model)
+    return edits, outside, reason
 
 
-def read_audit(reply: str, tests_failed: bool) -> dict:
-    audit = parse(reply, "gemini")
-    need(set(audit) == {"verdict", "findings"} and audit["verdict"] in ("pass", "block"), "gemini")
-    need(isinstance(audit["findings"], list), "gemini")
+def read_audit(reply: str, tests_failed: bool, model: str = "gemini") -> dict:
+    audit = parse(reply, model)
+    need(set(audit) == {"verdict", "findings"} and audit["verdict"] in ("pass", "block"), model)
+    need(isinstance(audit["findings"], list), model)
     blocking = False
     for f in audit["findings"]:
-        need(isinstance(f, dict), "gemini")
-        need(set(f) == {"severity", "layer", "path", "message", "fix"}, "gemini")
-        need(f["severity"] in ("blocking", "minor") and f["layer"] in OWNER, "gemini")
-        need(is_text(f["message"]) and (f["fix"] is None or is_text(f["fix"])), "gemini")
+        need(isinstance(f, dict), model)
+        need(set(f) == {"severity", "layer", "path", "message", "fix"}, model)
+        need(f["severity"] in ("blocking", "minor") and f["layer"] in OWNER, model)
+        need(is_text(f["message"]) and (f["fix"] is None or is_text(f["fix"])), model)
         path = f["path"]
-        need(path is None or is_text(path), "gemini")
-        need(path is None or (safe_path(path) and layer_of(path) == f["layer"]), "gemini")
+        need(path is None or is_text(path), model)
+        need(path is None or (safe_path(path) and layer_of(path) == f["layer"]), model)
         blocking |= f["severity"] == "blocking"
-    need((audit["verdict"] == "block") == blocking, "gemini")
-    need(blocking or not tests_failed, "gemini")
+    need((audit["verdict"] == "block") == blocking, model)
+    need(blocking or not tests_failed, model)
     return audit
