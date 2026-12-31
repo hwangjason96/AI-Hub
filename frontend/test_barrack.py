@@ -55,7 +55,7 @@ class BarrackPage(unittest.TestCase):
     def route(self, route):
         request = route.request
         path = request.url.removeprefix(ORIGIN)
-        if path in ("/", "/app.js", "/panels.js", "/tasks.js", "/barrack.js", "/style.css"):
+        if path in ("/", "/app.js", "/panels.js", "/tasks.js", "/runs.js", "/results.js", "/barrack.js", "/style.css"):
             return route.fulfill(path=PUBLIC / (path[1:] or "index.html"),
                                  headers={"Referrer-Policy": "no-referrer"})
         if path == "/api/chats":
@@ -88,6 +88,8 @@ class BarrackPage(unittest.TestCase):
                 return route.fulfill(json=p["current_task"])
             if path == base:
                 return route.fulfill(json=p)
+            if path == base + "/runs":
+                return route.fulfill(status=404, json={"error": {"code": "not_found", "message": "Unknown route"}})
             if path == base + "/archive":
                 self.assertEqual(request.method, "POST")
                 self.assertEqual(request.post_data_json, {})

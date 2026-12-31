@@ -97,7 +97,46 @@
           <button id="retryTask" hidden>Retry</button>
           <div id="artifacts"></div>
         </section>
-        <section><h2>Training results</h2></section>
+        <section id="results">
+          <h2 tabindex="-1">Training results</h2>
+          <div id="runBar">
+            <button id="train" class="send" disabled>Train</button>
+            <span id="activeRun" role="status"></span>
+            <button id="stopRun" hidden>Stop</button>
+          </div>
+          <p id="availability" class="run-status" role="status"></p>
+          <p id="runNotice" role="status"></p>
+          <button id="retryRun" hidden>Retry</button>
+          <p id="runRead" class="run-status" role="status"></p>
+          <div id="snapshot" hidden>
+            <p id="runState" role="status"></p>
+            <p id="runError" class="failed" role="status"></p>
+            <p id="metric"></p>
+            <p id="scores"></p>
+            <button id="scoreFinal" hidden>Score final month</button>
+            <svg id="loss" viewBox="0 0 400 190" role="img" aria-label="Loss by step" aria-describedby="lossSummary">
+              <path d="M102 18V148H388"/>
+              <text x="0" y="12">Loss</text>
+              <text x="245" y="187" text-anchor="middle">Step</text>
+              <g id="ticks"></g>
+              <polyline/>
+              <circle r="4"/>
+            </svg>
+            <p id="lossSummary"></p>
+            <details id="values">
+              <summary>Loss values</summary>
+              <div tabindex="0" aria-label="Loss values" role="region">
+                <table aria-label="Loss by step">
+                  <thead><tr><th>Step</th><th>Loss</th></tr></thead>
+                  <tbody></tbody>
+                </table>
+              </div>
+            </details>
+            <details><summary>Run details</summary><pre id="runInfo" tabindex="0"></pre></details>
+            <details><summary>Settings</summary><pre id="settings" tabindex="0"></pre></details>
+            <details id="diagnostics"><summary>Training output</summary><pre id="output" tabindex="0"></pre></details>
+          </div>
+        </section>
       </div>
       <form id="modify">
         <div class="composer">
@@ -108,7 +147,15 @@
         <button type="button" id="retryModify" hidden>Retry</button>
         <button type="button" id="editModify" hidden>Edit</button>
       </form>
-      <section id="past"><h2>Past runs</h2></section>
+      <section id="past">
+        <div id="pastHeading">
+          <h2>Past runs</h2>
+          <button id="viewActive" hidden>View active run</button>
+        </div>
+        <p id="historyStatus" role="status"></p>
+        <div id="runList"></div>
+        <button id="older" hidden>Older runs</button>
+      </section>
     </section>
   </main>
   <nav id="modules" aria-label="Modules">

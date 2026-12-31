@@ -462,7 +462,10 @@ class TaskTests(BarrackPage):
         expect(self.find("#modify .send")).to_be_enabled()
         self.track_reads()
         self.refresh_now()
-        self.assertEqual(self.page.evaluate("reads"), [])
+        # Training results refresh independently when the page becomes visible.
+        project = "/api/projects/" + self.task["project_id"]
+        reads = self.page.evaluate("reads")
+        self.assertEqual([url for url in reads if url == project or url.startswith("/api/tasks/")], [])
 
     def test_late_receipt_after_newer_project_snapshot(self):
         held = []

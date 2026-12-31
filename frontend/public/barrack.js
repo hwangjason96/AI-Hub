@@ -1,3 +1,4 @@
+import { initRuns } from './runs.js'
 import { initTasks } from './tasks.js'
 
 const $ = selector => document.querySelector(selector)
@@ -24,7 +25,8 @@ function draft() {
 }
 
 export function initBarrack(api) {
-  const tasks = initTasks(api)
+  const runs = initRuns(api)
+  const tasks = initTasks(api, runs.resume)
   let blocked = false
   let selected = null
   let selection = 0
@@ -47,6 +49,7 @@ export function initBarrack(api) {
   function block() {
     blocked = true
     tasks.block()
+    runs.block()
     $('#projectStatus').textContent = ''
     $('#projectListStatus').textContent = ''
     $('#createStatus').textContent = ''
@@ -55,6 +58,7 @@ export function initBarrack(api) {
 
   function select(id) {
     tasks.close()
+    runs.close()
     selected = id
     selection++
     $('#projectStatus').textContent = ''
@@ -71,6 +75,7 @@ export function initBarrack(api) {
       $('#projectStatus').textContent = 'Could not load this project’s task. Select the project again.'
       return
     }
+    runs.open(project.project_id)
     tasks.open(project.project_id, current_task)
     $('#projectName').textContent = name
     $('#goal').textContent = goal
@@ -181,12 +186,12 @@ export function initBarrack(api) {
     } catch (error) {
       if (!blocked && selected === id)
         $('#projectStatus').textContent = error.code === 'project_busy'
-          ? 'Finish the current task before archiving this project.'
+          ? 'Finish the current task and wait for any training or final run to finish before archiving.'
           : error.code ? error.message : 'Archive unconfirmed. Try Archive again.'
     } finally {
       archiving.delete(id)
       controls()
     }
   }
-  return { refresh, block, resume: tasks.resume }
+  return { refresh, block, resume() { tasks.resume(); runs.resume() } }
 }

@@ -146,7 +146,7 @@ function review() {
   }
 }
 
-export function initTasks(api) {
+export function initTasks(api, merged) {
   const projects = new Map()
   let current, blocked = false
   let timer, controller, render, displayed
@@ -229,7 +229,10 @@ export function initTasks(api) {
       write('#pollStatus', '')
       if (task.project_id === state.id && (projectRead || task.task_id === state.idToRead)) {
         const refreshing = state.refreshing
-        if (accept(state, task) && (refreshing || displayed !== state.task)) display(state.task)
+        if (accept(state, task) && (refreshing || displayed !== state.task)) {
+          if (task.status === 'merged' && displayed.status !== 'merged') merged()
+          display(state.task)
+        }
       }
       schedule(1000)
     } catch (error) {

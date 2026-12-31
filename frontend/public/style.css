@@ -59,7 +59,7 @@ small { font-size: 11px; letter-spacing: 0; color: #4654a5; background: #eef1ff;
 .prompt { padding: 12px 14px; background: #f2f5f1; border-radius: 12px; margin-bottom: 16px }
 .prompt:not(:first-child) { margin-top: 28px }
 .failed, #access, #notice { color: #993e21 }
-.pending { color: var(--muted) }
+.pending, .run-status { color: var(--muted) }
 a { color: #324fbd }
 #notice, #access { font-size: 14px; text-align: center }
 #notice button { display: inline-flex; color: var(--green); text-decoration: underline }
@@ -135,9 +135,9 @@ form p { text-align: center; font-size: 12px; color: var(--muted); margin: 9px 0
 #taskInfo, #pollStatus, #modifyStatus { color: var(--muted); font-size: 14px }
 #project #modifyStatus { margin-top: 6px }
 #artifacts { margin-top: 12px }
-#artifacts details { border-top: 1px solid var(--line) }
-#artifacts summary { cursor: pointer; padding: 11px 0; font-weight: 550 }
-#artifacts pre {
+#tasks details { border-top: 1px solid var(--line) }
+#tasks summary { cursor: pointer; padding: 11px 0; font-weight: 550 }
+#tasks pre {
   margin: 0 0 12px; padding: 12px; background: #f4f7f4; border-radius: 10px;
   max-height: 42dvh; overflow: auto; white-space: pre-wrap; font: inherit;
 }
@@ -149,4 +149,43 @@ form p { text-align: center; font-size: 12px; color: var(--muted); margin: 9px 0
 @media (max-width: 740px) {
   #tasks section { padding: 14px }
   #modify svg { display: none }
+}
+
+#runBar {
+  display: flex; align-items: center; gap: 8px; background: white;
+  position: sticky; top: 0; padding: 6px 0; z-index: 1;
+}
+#activeRun, #runState { font-weight: 650; color: var(--green) }
+#activeRun { flex: 1; font-size: 14px }
+#stopRun, #scoreFinal, #retryRun, #older {
+  padding: 0 12px; border: 1px solid var(--line); color: var(--green);
+}
+#stopRun { color: #993e21 }
+#scoreFinal, #snapshot, #older { margin-top: 10px }
+#scores, #lossSummary, #runList { font-variant-numeric: tabular-nums }
+#scores { font-weight: 550 }
+#loss { display: block; width: 100%; height: auto; margin: 12px 0 4px; color: var(--muted) }
+#loss text { stroke: none; fill: currentColor; font-size: 15px }
+#loss polyline { stroke: var(--green); stroke-width: 2.5 }
+#loss circle { stroke: white; fill: var(--green) }
+#project #lossSummary { margin: 8px 0; font-size: 14px; color: var(--muted) }
+#values div { max-height: 30dvh; overflow: auto }
+#values table { width: 100%; text-align: right; font-variant-numeric: tabular-nums }
+#values th { position: sticky; top: 0; background: #edf1ec }
+#values :is(th,td) { padding: 4px 10px }
+#snapshot pre { font: 13px/1.6 monospace }
+#pastHeading {
+  display: flex; justify-content: space-between; align-items: center;
+  background: white; position: sticky; top: 0;
+}
+#pastHeading button { color: var(--green) }
+#past #pastHeading h2 { margin: 0 }
+#runList { margin-top: 12px }
+#runList button {
+  scroll-margin-top: 48px;
+  width: 100%; display: grid; grid-template-columns: 1fr 1fr; padding: 10px;
+  text-align: left; border-top: 1px solid var(--line); font-weight: 450;
+}
+@media (max-width: 740px) {
+  #runList button { grid-template-columns: minmax(0,1fr); gap: 2px }
 }
