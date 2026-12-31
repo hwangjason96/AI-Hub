@@ -584,6 +584,7 @@ class RestartTest(TrainingCase):
                 doc = await self.until(run_id, "failed")
                 self.assertEqual((doc["error"]["code"], doc["attempt"]), ("invalid_weights", 1))
                 self.assertEqual(self.calls, ["train"])
+                self.assertEqual(list(self.config.data.glob("weights/.*")), [])
 
     async def test_a_stop_that_cannot_be_finished_waits(self):
         project_id, turns = await self.ready(), []

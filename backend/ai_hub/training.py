@@ -415,11 +415,12 @@ class Training:
             try:
                 await self._train_once(run_id, doc)
             except BaseException:
-                self._staging(run_id).unlink(missing_ok=True)
+                self._drop_staging(run_id)
                 raise
             doc = self._fresh(run_id)
         # From here on a restart comes back to this point and never trains again.
         if not await self._thread(self._publish, run_id, doc["_publish"]):
+            await self._thread(self._drop_staging, run_id)
             raise Failed("invalid_weights")
         doc = self._fresh(run_id)
         doc.update(status="validating", weights=doc["_publish"], _publish=None)
@@ -464,6 +465,13 @@ class Training:
 
     def _staging(self, run_id: str) -> Path:
         return self.weights / f".staging-{run_id}"
+
+    def _drop_staging(self, run_id: str):
+        path = self._staging(run_id)
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        else:
+            path.unlink(missing_ok=True)
 
     def _sync(self):
         with folder(self.weights) as here:
@@ -528,7 +536,7 @@ class Training:
             if wanted and await self._thread(self._publish, run_id, wanted):
                 doc["weights"] = wanted  # finished before the stop
             doc["_publish"] = None
-            await self._thread(lambda: self._staging(run_id).unlink(missing_ok=True))
+            await self._thread(self._drop_staging, run_id)
         part = job(doc, target)
         part.update(status="stopped", finished_at=now(), error=None)
         self.runs.save(doc, now())
