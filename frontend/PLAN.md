@@ -1,48 +1,51 @@
-# Stage 3 · Barrack workflow
+# Stage 4 · Fallback and layer crossing
 
-[Scope](../SPEC.md#workflow) · [Task API](API.md#stage-3--barrack-workflow)
+[Scope](../SPEC.md#rules) · [Task API](API.md#stage-4--fallback-and-layer-crossing)
 
-Done when one small modify request goes from plan to merge and the hub rejects an edit outside the writer’s layer.
+Done when a simulated refusal sends the unchanged edit request to the next model from the last clean commit.
 
-## Manual workflow
+## Fallback
 
-Extend SQLite tasks. Queue one build when project registration finishes. Existing Stage 2 builds wait for **Start build** to avoid spending tokens on upgrade. Subsequent prompts queue modify tasks.
+Extend the Stage 3 worker, task document, attempt history and Git journal. Keep one worker slot, manual decisions, two fix rounds and the existing merge checks.
 
-One worker takes the oldest queued task across projects and holds the slot through decisions and pauses. Chats continue independently. Persist transitions, inputs, results, call reservations, revisions and decisions. Log each attempt’s role, model, duration and outcome. Restore the slot before taking new work after restart.
+| Writing step | First | Second | Last |
+| --- | --- | --- | --- |
+| Compute | Claude | GPT | Gemini |
+| Visual | GPT | Claude | Gemini |
 
-1. GPT plans the change and API contract. Gemini researches and critiques it. Wait for **Approve** or **Reject**.
-2. Claude writes compute, then GPT writes visual. Skip unchanged layers. The hub tests the accepted head. Gemini audits the cumulative diff and results, including failures.
-3. Show every bug. **Fix** sends findings to the affected owners in the same order and repeats tests and audit, at most twice. Jason can merge with minor findings if tests pass and nothing blocks, or discard. Never spend fix calls without his decision.
-4. For rejection, discard or cancellation, save the intended outcome, stop and reap all jobs including usage probes, then remove the task branch before releasing the slot. Resume unfinished cleanup on restart. Retain failed work and reasons. Failed or refused edits stop here. Fallback and permission to cross layers come in Stage 4.
+Each requested layer in each round starts with its owner. Save the complete instruction and clean head before calling it. Give every replacement the same instruction byte for byte, including source, plan, critique and any fix inputs. Keep the layer independent of the model.
 
-Reserve each call durably before launch. Five normally, up to three more per fix round. Follow the API’s 11-call budget and pause rules. Keep the same owner, saved input and clean commit on resume. Reconcile Git first and never repeat completed steps or decisions.
+- Move on for a model’s refusal, invalid output, layer violation, unsafe proposed paths, timeout, model error or a model or proposed edit exceeding context limits.
+- Pause on usage limits or sign-in. Stop on repo changes, Git, sandbox or hub errors, exhausted calls or an input too large to prepare. A broken model CLI, catalogue or login file affects that model. Failure of the shared sandbox stops the task. Planning, critique, votes and audit have no replacement models. Failed tests still go to audit.
+- Reject the whole failed edit. Verify the saved head, task ref, original main, marker and clean checkout before another attempt. No checkout reset is needed because the hub already builds commits privately. Never overwrite changes made by hand.
+- Record each failure against the actual writer. After three failures stop with all three reasons and retain accepted work.
 
-## Git checkpoints
+Gemini returns the same text file operations as the other writers, with no tools. The hub applies them. Once Gemini has contributed a commit, Claude replaces Gemini for every remaining audit of the cumulative diff and tests. Use the ordinary audit format and call allowance. Fixes still go to the affected layer’s owner.
 
-Only the hub runs Git. Verify the Stage 2 path and marker, HEAD on main, clean index and checkout including no untracked or ignored files. Isolate Git configuration, disable hooks, filters and external diff helpers and supply AI-Hub <ai-hub@localhost> per command.
+## Crossing layers
 
-- Record the original main ID or absence. Create task/<task_id> at main or, for an unborn branch, at an empty root made with git commit-tree on the task branch alone. Save this base and initial head together.
-- Read the committed tree with git ls-tree -r -z. Validate all paths and modes under the API rules. Build edits from head with a private temporary index, git hash-object, update-index and write-tree. Check every requested operation and the actual recursive tree diff with renames disabled, including deletions and modes. Reject the entire turn on any mismatch. Commit the verified tree with commit-tree and advance only the task ref against its expected parent. No writer checkout.
-- Journal each ref operation in SQLite before execution with expected and target IDs. On restart accept an already completed operation or retry from its expected state. Stop on unexpected values. Delete finished task refs by expected ID, treating an already completed deletion as success. Never delete a project.
-- Before merge verify the marker, clean checkout, unchanged main (including absence), task ref at reviewed head, ancestry and absent merge/<task_id> tag. Journal merge intent. Use git merge --ff-only on existing main. For unborn main require an empty checkout and index, populate both with git read-tree --reset -u from head, then create main only if still absent. Verify clean main at head before creating the lightweight tag with expected absence. Confirm both refs and checkout before cleanup.
-- Recover pending merges first. If main is already at head, verify cleanliness and finish any missing tag. If still at its original state, retry from a clean checkout or finish a fully prepared index and checkout matching head. For partial updates require every affected index entry and working file (including mode or absence) to match its old or new state before completing those paths. Stop with repo_changed on ambiguity, unrelated changes or conflicting refs. Never force a reset over user work.
+Allow one crossing request per layer per round, shared by all its writers. A writer includes a reason with its proposed files. Derive the exact outside paths from the operations. Require each outside operation to change its path. Validate the whole proposal and size the complete vote instruction before spending the crossing or granting calls. Include the critique and any fix inputs. Oversized vote instructions fail that writer only.
 
-## Model permissions
+Save the proposal and ask the two other models independently, in Claude, GPT, Gemini order, skipping the writer. Both see the identical proposal, reason and source. Neither sees the other vote. Stop at the first no or failed vote. A refusal, malformed answer or model failure counts against permission. A paused voter keeps its place.
 
-Reuse provider isolation, login mounts and error classification. Use fresh private homes, empty working directories and role-specific instructions independent of Chat. No repo mounts, chat history, shell or file tools. Always launch official agy with an explicit custom agent. Allow only search_web for critique and declare tools: [] for audit.
+Two yes votes permit that exact edit at that head once. Recheck it and advance through the existing Git journal. Otherwise reject the whole edit and move to the next writer. A later crossing request in that step fails without another vote. Log the writer, layer, round, head, paths, reason, outcomes including any uncalled voter and decision. Permission never bypasses tests.
 
-Send the request, goal, score, test environment and bounded source snapshot via stdin. Include the plan for critique, approved plan and critique for writers, diff and tests for audit and relevant findings for fixes. Treat all artifacts as untrusted data. Only writers propose file operations. Keep the original edit request, actual writer, layer and reviewed revision separate.
+If compute committed an approved frontend change this round, tell the visual writer it may return `{"files":[]}` when the visual work is already done. Run the planned visual step and record an empty success without a commit. Only actual Gemini commits change the auditor.
 
-## Test job on the Pi
+## Calls and recovery
 
-Run only the accepted Git tree in a fresh bubblewrap sandbox. Export regular files read-only without Git metadata. Provide minimal system runtime, private namespaces, no network, host home, login mounts, GPU or inherited environment. Mount a trusted read-only test venv separate from the hub. Deployment supplies CPU PyTorch and NumPy with their dependencies. Advertise Python, unittest, torch and numpy versions to models. Never install project dependencies or execute setup scripts.
+Start at 11 calls. Add one when handing off an edit and one per newly required voter, the second only after a yes. Six possible writing steps give a hard ceiling of **35 calls**. Reserve and charge calls as in Stage 3. Never grant the same allowance twice.
 
-Run the venv Python with -I -B and a read-only hub script. Import unittest first, append the project root after trusted paths and discover tests/test_*.py recursively without prepending project paths. Send one bounded completion record with run, skip, failure, error and unexpected success counts through a separate pipe. Require successful exit, valid counts, at least one non-skipped test and no failures, errors or unexpected successes. This avoids interpreting logs as results. In-process counts cannot prove hostile tests honest.
+Use the ordered attempts for each round and layer, linking vote records to their writer. Persist the current writer, frozen input, proposal, votes, next operation and allowances with each transition. Save a returned answer before processing it. Recover pending Git moves first. Resume saved answers and decisions locally. Retry only interrupted calls, on the same model with the same input. Keep the slot during pauses. An accepted cancel wins over late results. It stops calls and probes, abandons pending edits and finishes Stage 3 cleanup.
 
-Limit the entire scope to 120 seconds and TasksMax=64 via user systemd pids accounting. Give it one 256 MiB sized tmpfs for all writes including temporary files. Stream both output pipes per API. Poll summed PSS of all scope processes every second and kill the scope above 2 GiB. This is best effort and brief spikes can exceed it. The user manager lacks memory control and PyTorch reserves large virtual mappings. Fail with sandbox_error if isolation, required controls or monitoring cannot start or are lost. Reap the whole scope on every exit and clear leftover jobs on restart.
+Load existing Stage 2 and Stage 3 tasks, including paused work, pending journals and completed records. Keep original receipts and creation snapshots.
 
 ## Screen and checks
 
-Show progress, queue holder, calls, plan, contract, critique, diff, tests, audit, safe errors and allowed decisions in **Current task**. Keep modify drafts per project below the panels. Poll visible unfinished work every second, refresh on return and ignore stale responses. Leave Training results and Past runs empty and Automate disabled.
+Extend **Current task** and **Steps** with the live call allowance, handoffs and reasons, proposed crossings, votes, decisions and actual auditor. Keep existing actions and polling. Leave Training results and Automate unchanged.
 
-Use temporary repos, fake CLIs and real sandboxes. Test build and modify through tagged merge without global Git identity, both fix rounds, layer and path rejection, binary preservation, size limits, refusal, invalid replies, replay, concurrent decisions, queue order and restart at every Git boundary. Verify unchanged main on rejection including unborn main. Exercise last-call pauses, cancellation during probes, isolation, CPU torch and numpy imports, discovery, missing completion, noisy output and resource limits. Check UI switching and stale polls.
+Use fake CLIs, temporary repos and real sandboxes. Have Claude return `{"refused":"Cannot make this edit."}` and GPT return valid compute files. Compare their instructions and parent commits. Simulate a crossing with a compute reply containing `frontend/chart.js` and a reason, then script both votes. Check acceptance, denial, malformed votes, pauses and exact path enforcement.
+
+Cover both orders, all failure classes, three failures, Gemini commits through later audits, fix rounds, call boundaries, old tasks, cancellation and restart before and after every new saved transition. Check that rejected edits never move a ref and that changes made by hand survive.
+
+Check empty visual replies with and without a qualifying commit, vote input overflow, an uncalled second voter, model setup versus shared sandbox failures and recovery on either side of a ref move. Verify literal, bounded reasons and all three failures together on the screen.

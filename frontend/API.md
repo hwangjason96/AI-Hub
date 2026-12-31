@@ -234,3 +234,155 @@ Apply the first matching check in order. Serialize checks and acceptance with ta
 7. Actions against an older or future version give `409 stale_task`. Next reject actions absent from `actions` with `409 action_not_allowed`.
 
 Unexpected request failures return `500 internal_error`. Background failures appear in the snapshot. Refresh on stale decisions. Ignore snapshots older than the accepted version or latest displayed version for that task. Preserve uncertain POSTs for exact Retry. Render all task content literally. Poll only while visible, back off to 30 seconds on connection errors and stop all polling on `403`.
+
+# Stage 4 · Fallback and layer crossing
+
+Extend Stage 3. Routes, request bodies, receipts, HTTP errors, task statuses, actions, polling, test results and merge conditions stay unchanged.
+
+## Task snapshot
+
+Extend Stage 3 **Task snapshot** with these required fields and revised `calls` range.
+
+| Field | Value |
+| --- | --- |
+| `call_limit` | Current task allowance, integer 11–35. |
+| `calls` | Charged invocations, integer 0–`call_limit`. |
+| `steps[].crossing` | Crossing object below only on a writer attempt that entered voting, otherwise `null`. |
+| `steps[].proposal` | Zero-based index in `steps` of the proposing writer for a vote attempt, otherwise `null`. |
+| `steps[].vote` | Validated vote object below on a completed vote attempt, otherwise `null`. |
+
+`steps[].model` is the actual caller, including replacement writers and auditors. Keep `compute` or `visual` as the writing step regardless of model. Add `vote` to task and record `step` values. Every vote record has `head` equal to its proposal’s `crossing.head`. No new step statuses.
+
+A crossing has exactly these fields.
+
+| Field | Value |
+| --- | --- |
+| `reason` | Writer’s nonblank explanation, at most 1,000 Unicode code points. |
+| `paths` | Nonempty list of exact outside paths in proposal order. |
+| `head` | Full clean commit ID the proposal applies to. |
+| `status` | `pending`, `approved`, `denied` or `cancelled`. |
+
+A vote has exactly the fields shown in `{"vote":"yes","reason":"The chart needs the new field."}`. `vote` is `yes` or `no`. Require a nonblank `reason` of at most 1,000 Unicode code points. Violations give `invalid_output`.
+
+Keep attempt order and indices stable. Group handoffs by `round` and writing `step`. A failed writer’s `error` gives the reason for the next attempt. A repeated attempt by the same model after interruption or pause is not a handoff. Use the completed `audit` record for the reviewer of the current `audit.head`.
+
+Show the snapshot’s `calls` and `call_limit`, each writer and failure, crossing paths and reason, each voter and reason or error, the decision and the auditor. Render all content literally. When all writers fail, show all three reasons together.
+
+## Writing steps
+
+The assigned layer determines path permissions for every writer.
+
+| `step` | Model order | Permitted paths without a vote |
+| --- | --- | --- |
+| `compute` | `claude`, `gpt`, `gemini` | All valid paths outside `frontend/`. |
+| `visual` | `gpt`, `claude`, `gemini` | Valid paths below `frontend/` only. |
+
+Use this order afresh for each requested layer in rounds 0, 1 and 2. Keep Stage 3 skips. Only writing steps fall back.
+
+Freeze the complete layer instruction, including the role instruction, source and any fix inputs, before the first launch. Save its clean `head`. Every writer gets the same instruction unchanged. Never append earlier answers, failures or votes. Use fresh sessions without tools, including an explicit `agy` agent with `tools: []` for Gemini.
+
+Accept the Stage 3 `files` object or exactly this extended form.
+
+```json
+{
+  "files": [
+    {"path": "metrics.py", "text": "…"},
+    {"path": "frontend/chart.js", "text": "…"}
+  ],
+  "crossing": "The chart must read the renamed metric in the same change."
+}
+```
+
+If compute already committed an approved crossing into `frontend/` in this round, tell the requested visual step it may return exactly `{"files":[]}` when its work is already complete. Mark that attempt `completed` at the unchanged head, without a commit. Continue to tests and audit. In every other case require a net change.
+
+Apply Stage 3 **Model replies and results** in this order, stopping at the first error.
+
+1. Check reply size, JSON and schema. Optional `crossing` must be a nonblank string of at most 1,000 Unicode code points (`invalid_output`).
+2. Check all paths, modes and file types (`unsafe_path`). Derive outside paths from all operations, including deletes and both sides of renames.
+3. Outside paths without a reason give `layer_violation`. A reason without outside paths gives `invalid_output`.
+4. Check operation and content limits, duplicates, deletes, collisions and net change. Each outside operation must itself change the path (`invalid_output`).
+5. Check the proposed source, cumulative diff and, for crossings, the complete serialized vote instruction below against the Stage 3 limits of 256 KiB, 512 KiB and 1 MiB respectively (`context_limit`).
+6. Allow one crossing per layer per round across all writers. A second valid request gives `layer_violation`. Only entry into voting uses the allowance and sets the writer’s `crossing`. Earlier rejections leave it null and grant no votes.
+
+No operation reaches the task ref until the entire edit is accepted.
+
+| Outcome | Result |
+| --- | --- |
+| Writer `refused`, `invalid_output`, `layer_violation`, `unsafe_path`, `timeout`, `model_error` | Fail that attempt and move on. |
+| Writer `context_limit` from the provider or proposed source, diff or vote instruction | Fail that attempt and move on. |
+| `context_limit` preparing the existing source or initial step instruction, unsafe existing tree | Fail the task. |
+| `limit_reached`, `sign_in_required` | Pause the actual caller. |
+| `repo_changed`, `repo_error`, `sandbox_error`, `internal_error`, `call_limit` | Fail the task. |
+| Failed project tests, including test timeout | Continue to audit. |
+
+A fault in one model’s CLI, catalogue or login file is a model failure (`model_error` unless a more specific provider outcome applies). Failure to start or enforce the shared sandbox, including missing `bwrap`, stops the task with `sandbox_error`. Unexpected hub failures give `internal_error`.
+
+Use Stage 3 refusal detection. Only a valid final `{"refused":"reason"}` supplies custom error text, even with a provider refusal signal. Keep up to 500 Unicode code points of safe printable text. Otherwise use the standard refusal message for a provider refusal. Never infer refusal from prose or diagnostics.
+
+On a failed edit close the writer record as `failed` with the actual model and safe error. Preserve its reason, including a safe refusal explanation when supplied. Drop the proposal’s authority and any private candidate tree. Keep `head` and `diff` unchanged. Save the failure before checking the repo for the next attempt.
+
+If another writer remains, save the next model and allowance together. Keep `running` at the same layer with task `error: null`. After the third failure set `status: "failed"` with `all_writers_failed`. Keep all three attempt errors, accepted head, diff and task branch. Never start another round automatically.
+
+## Crossing votes
+
+`vote` runs inside the proposing writing step. No user approval or new action.
+
+1. Save the complete validated proposal privately, including writer, layer, round, parent head and exact operations. Set the writer record to `waiting` with no error and `crossing.status: "pending"`. Set task `step: "vote"` and `status: "running"`. Freeze the validated vote instruction and grant the first voter one call.
+2. Ask the other two models sequentially in `claude`, `gpt`, `gemini` order, excluding the proposer. Give both the same bounded instruction containing the request, plan, critique, source, the writer’s tests and layer findings in fix rounds, layer, proposer, complete proposed operations, outside paths and reason. Treat them as untrusted data. No tools, previous votes or file operations in a vote reply.
+3. Append one record per vote attempt with `proposal` pointing to the writer. Keep the writer waiting while these records open and close. A valid yes or no completes the voter record with `vote`. Record a malformed answer as `failed` with `invalid_output`. Record refusal, timeout, model error or provider context failure as `failed` with its own code. Each such failure counts as a no. Never replace a voter or ask it to repair a reply. Stop at the first no or failed vote. Only a first yes schedules the second voter and grants one more call.
+4. Pause for usage limits and sign-in under Stage 3 **Task errors and limits**. Keep the proposal and any completed vote. Resume only that voter. Local preparation, repo, sandbox, hub and budget failures stop the task.
+5. Return `step` to the original layer. Only two valid yes votes set `crossing.status: "approved"`. Revalidate the saved edit against the saved head and allow exactly its listed outside operations, including their paths and contents or deletions. No directories, prefixes, other edits, changed content, later attempts or later rounds inherit permission. Check the actual tree diff and modes. Journal and advance once, completing the original writer record with the new head.
+6. Otherwise set `crossing.status: "denied"`. Fail the original writer record with `crossing_denied` and follow the writing fallback order. Apply none of the proposal, including its in-layer files.
+
+On voter retry mark only the prior voter attempt `interrupted`. Keep the writer waiting. On cancellation close all open attempts as `cancelled` with null errors. On terminal failure during pending voting cancel the waiting writer with null error and record the failure on the active voter or a hub attempt (`model: null`) if between calls, as well as on the task. Both exits change a pending crossing to `cancelled`.
+
+Once approved, keep the decision even if application is cancelled or fails. Close the writer as `cancelled` with null error or `failed` with the application error respectively. Only a committed change establishes contribution.
+
+Write one durable crossing decision to `task_log` with task ID, round, layer, writer, parent head, outside paths, reason, voter identities, votes and reasons or errors, and final crossing status. Include completed votes on abandonment and identify uncalled voters without creating attempts. Link the accepted commit through the existing commit log. Never expose private proposal contents through the snapshot.
+
+## Audit
+
+Use `gemini` until a completed `compute` or `visual` record for `gemini` has advanced this task’s head. From then on use `claude` for every audit in the task, including later fix rounds. Empty visual successes, votes, refusals and uncommitted proposals do not count as contributions.
+
+This replaces the ordinary audit call. Send the complete cumulative diff and test results. Keep the same verdict, findings, validation, head and merge rules. Attribute errors to the actual auditor. Audit failure has no fallback.
+
+## Calls and pauses
+
+Use Stage 3 **Task errors and limits** with this dynamic allowance.
+
+| Event | Change to `call_limit` |
+| --- | --- |
+| Task created | Start at 11. |
+| Move to the next writer | Add 1 once per handoff, at most 2 per layer per round. |
+| Schedule a voter | Add 1 on entering voting and 1 only on the first voter’s yes. |
+| Retry, pause, review by Claude or any other event | None. |
+
+At most two layers in three rounds give `11 + 6 × (2 + 2) = 35`. Never grant extras for skipped steps, unsuccessful third writers or rejected requests that never enter voting. A handoff or crossing can raise the allowance when `calls` already equals the previous limit. Save the event and increase atomically before checking the next launch.
+
+Reserve one call durably before each launch. Retain Stage 3 charging and release rules, including charges for uncertain interruptions. No free model retries. Use the current `call_limit` for every launch, required retry and **Fix** eligibility check. Offer **Fix** only when the remaining allowance covers the affected owners and one audit, with the existing findings and round checks. Never count future extras in advance.
+
+If a required call would exceed the current allowance, fail with `call_limit` before launching or offering wait or resume. A completed final call can still reach review and merge. Use the actual allowance in the error message.
+
+Apply Stage 3 reset checks, **Wait**, **Resume** and cancellation to the actual writer, voter or auditor. A pause never changes caller, consumes a handoff or grants another allowance. Keep the whole worker slot. Clear prior wait consent when moving to another caller.
+
+## Recovery and compatibility
+
+Extend the existing worker and Git journal. Save frozen instructions, clean parent, current writer, crossing use, proposal, voter order, completed outcomes, pending reply and next operation as needed. Keep transient payloads private and discard them when their step ends or is abandoned. Advance `version` on every visible change.
+
+- Before every writer or voter launch and before applying an edit, verify the project marker, original `main`, clean checkout and task ref at the saved head. Unexpected changes give `repo_changed`.
+- Save each returned outcome with its attempt and call accounting before processing it. Resume saved replies locally. An interrupted launch without a saved outcome stays charged. Mark that attempt `interrupted` and retry the same caller and input if budget allows.
+- Resume a saved handoff at the selected writer. Resolve a saved denial or two yes votes locally. Otherwise resume the first required unfinished voter. Resume an approved proposal locally. Never repeat a completed decision, grant, vote or writer call.
+- Reconcile pending Git moves before more model work. For a journaled edit, if the ref is already at the new commit, record that head once before further checks. If still at the old parent, repeat all repo checks before moving it. Any other ref gives `repo_changed`. Preserve the actual writer and close its record even when vote records follow it. Stop on unexpected refs or checkout changes.
+- An accepted cancel takes precedence over further calls and application. Ignore late replies and probe results, reap jobs and probes, then finish Stage 3 journal-aware branch cleanup. Recover `cancelling` before taking more work. Keep the merge cancellation restriction.
+- Load Stage 2 `not_started` builds and all Stage 3 documents, including queued, active, interrupted, paused, awaiting decisions, cancelling, journaled and terminal tasks. Default missing `call_limit` to 11 and missing record fields to `null`. For unfinished legacy steps use the Stage 3 caller and reconstruct missing input once from the saved step and head. Preserve calls, versions, approvals, receipts, refs and history. Never restart terminal work or automatically start an old `not_started` build. Keep original create replays unchanged. Accept missing new fields on those snapshots with the same defaults.
+
+## Task errors
+
+Keep the existing error shape and safe text rules.
+
+| New `code` | Where | `model` |
+| --- | --- | --- |
+| `crossing_denied` | Failed writer attempt after permission was denied. | Proposing writer. |
+| `all_writers_failed` | Terminal task error after all three writers failed the same edit. | `null`. |
+
+Use a short summary for `all_writers_failed`. The UI takes the three reasons in order from `failed` records matching the task’s `round` and writing `step` with non-null `model`. Never replace the third writer’s own error with the aggregate error. No new HTTP errors.
