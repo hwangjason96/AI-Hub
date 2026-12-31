@@ -1,6 +1,8 @@
 import asyncio
+import io
 import json
 import re
+from unittest.mock import patch
 
 from ai_hub.store import MAX_TURNS
 
@@ -100,6 +102,27 @@ class ApiTest(HubCase):
         self.assertEqual((await self.send("😀" * 16_000))[0], 202)
         self.assertError(await self.send("a" * 16_001), 413, "prompt_too_long")
         self.assertError(await self.send("a" * 2_000_000), 413, "prompt_too_long")
+
+    async def test_invalid_comes_before_too_long(self):
+        ok = {"turn_id": new_id(), "chat_id": None, "prompt": "a" * 2_000_000}
+        headers = {"Content-Type": "application/json"}
+        for name, body in {
+            "malformed": json.dumps(ok)[:-1],
+            "extra field": json.dumps(ok | {"extra": 1}),
+            "bad turn ID": json.dumps(ok | {"turn_id": "x"}),
+            "bad chat ID": json.dumps(ok | {"chat_id": "x"}),
+            "wrong type": json.dumps(ok | {"prompt": ["a" * 2_000_000]}),
+            "blank": json.dumps(ok | {"prompt": " " * 2_000_000}),
+        }.items():
+            with self.subTest(name):
+                reply = await self.call(
+                    "POST", "/api/turns", data=io.BytesIO(body.encode()), headers=headers
+                )
+                self.assertError(reply, 400, "invalid_request")
+
+    async def test_body_cap(self):
+        with patch("ai_hub.app.MAX_BODY", 1000):
+            self.assertError(await self.send("a" * 1001), 413, "prompt_too_long")
 
     async def test_snapshot_and_recents(self):
         prompt = "  first \n\n line " + "é" * 80 + " "

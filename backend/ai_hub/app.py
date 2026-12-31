@@ -13,7 +13,9 @@ from .store import Rejected, Store
 log = logging.getLogger("ai_hub")
 
 MAX_PROMPT = 16_000
-MAX_BODY = 1 << 20  # above any valid request, even with every character escaped
+# Only protects memory. It is far above any real request, because a body that is not read
+# in full cannot be validated, and invalid_request comes before prompt_too_long.
+MAX_BODY = 16 << 20
 UUID4 = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 JSON_TYPE = re.compile(r'application/json\s*(;\s*charset=("utf-8"|utf-8)\s*)?', re.I)
 
