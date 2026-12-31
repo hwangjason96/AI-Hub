@@ -190,7 +190,8 @@ class RealRunTest(TrainingCase):
             "run_id", "project_id", "version", "created_at", "updated_at", "started_at",
             "finished_at", "status", "head", "config", "score", "device", "split", "data_id",
             "attempt", "metrics", "metrics_count", "output", "truncated", "weights", "validation",
-            "final", "prior_finals", "error", "actions", "cycle_id"})  # fmt: skip
+            "final", "prior_finals", "error", "actions", "cycle_id", "base_model",
+            "model_id", "released", "peak_vram_mib"})  # fmt: skip
 
         # Neither a later merge, nor new data, nor a restart changes what the run is scored on.
         self.commit(code="def score(*_): return -1\n")
