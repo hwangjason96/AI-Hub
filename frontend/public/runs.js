@@ -1,4 +1,4 @@
-import { historyRow, results, state, write } from './results.js'
+import { deviceLabel, historyRow, modelWarning, results, state, write } from './results.js'
 
 const $ = selector => document.querySelector(selector)
 const path = id => 'projects/' + id + '/runs'
@@ -18,7 +18,7 @@ export function initRuns(api) {
     const { pending, stopping, sending, message } = current
     const locked = blocked || !!reservation || loading || sending || !!pending || !!stopping
     $('#train').disabled = locked || !ready || !!active
-    write('#activeRun', active ? state(active) + ' · ' + active.head.slice(0, 8) : '')
+    write('#activeRun', active ? state(active) + ' · ' + active.head.slice(0, 8) + ' · ' + deviceLabel(active) : '')
     $('#stopRun').hidden = !active?.actions.includes('stop')
     $('#viewActive').hidden = !active || blocked
     $('#stopRun').disabled = blocked || sending ||
@@ -131,6 +131,7 @@ export function initRuns(api) {
         if (list.active && !remember(list.active)) throw new Error('Old list')
         active = list.active
         ready = list.ready
+        write('#trainDevice', deviceLabel(list))
         history(list)
         write('#availability', list.reason?.message ?? '')
         // A cycle reserves its ID before training has created the run.
@@ -248,10 +249,12 @@ export function initRuns(api) {
   }
   $('#scoreFinal').onclick = () => {
     const { run_id: id, split, prior_finals, version } = displayed
+    const warning = modelWarning(displayed)
     if (!confirm('Score final month for run ' + id + '?\n' +
         split.final_start + ' up to but excluding ' + split.end +
         '\nPrior final requests for these dates: ' + prior_finals + ' (including failed or stopped jobs).' +
-        '\nRepeated use to choose a model makes this month less useful as an independent check.')) return
+        '\nRepeated use to choose a model makes this month less useful as an independent check.' +
+        (warning ? '\n' + warning : ''))) return
     send(current, { id, selection: id, url: 'runs/' + id + '/final', body: { action_id: crypto.randomUUID(), version } })
   }
 
@@ -279,6 +282,7 @@ export function initRuns(api) {
       select(null)
       rows.clear()
       $('#runList').replaceChildren()
+      write('#trainDevice', '')
       write('#availability', '')
       write('#historyStatus', '')
       write('#runRead', 'Loading training results…')

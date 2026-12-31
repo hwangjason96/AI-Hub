@@ -120,8 +120,11 @@
         <section id="results">
           <h2 tabindex="-1">Training results</h2>
           <div id="runBar">
-            <button id="train" aria-describedby="runLock availability" class="send" disabled>Train</button>
-            <span id="activeRun" role="status"></span>
+            <button id="train" aria-describedby="trainDevice runLock availability" class="send" disabled>Train</button>
+            <div>
+              <div id="trainDevice"></div>
+              <div id="activeRun" role="status"></div>
+            </div>
             <button id="stopRun" hidden>Stop</button>
           </div>
           <p id="runLock"></p>

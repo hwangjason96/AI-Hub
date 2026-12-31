@@ -13,7 +13,8 @@ LITERAL = "<img src=x> https://example.org"
 
 def summary(run):
     return {key: run[key] for key in (
-        "run_id", "project_id", "version", "created_at", "head", "status", "validation", "final", "actions")}
+        "run_id", "project_id", "version", "created_at", "head", "device", "base_model",
+        "status", "validation", "final", "actions")}
 
 
 def final_job(status, value=None):
@@ -30,6 +31,7 @@ class RunTests(BarrackPage):
         self.runs = []
         self.pages = []
         self.reason = None
+        self.main = dict(device="cpu", base_model=None)
         self.circles = self.find("#circles button")
         self.train = self.find("#train")
         self.stop = self.find("#stopRun")
@@ -41,12 +43,15 @@ class RunTests(BarrackPage):
     def add(self, **changes):
         run = dict(run_id=str(uuid4()), project_id=self.pid, version=4, created_at=NOW, updated_at=NOW,
                    started_at=NOW, finished_at=NOW, status="completed", head="a"*40, device="cpu",
+                   base_model=None, model_id=None, released=None, peak_vram_mib=None,
                    config=dict(data="dated_csv", settings=dict(seed=12, note=LITERAL)),
                    score=self.projects[0]["score"], split=SPLIT, data_id="c"*64, attempt=2,
                    metrics=[dict(step=3, loss=.5)], metrics_count=1, output=None, truncated=False,
                    weights=dict(bytes=2048, sha256="b"*64), validation=0, final=None,
                    prior_finals=3, error=None, actions=["final"])
         run.update(changes)
+        if run["device"] == "cuda":
+            run["config"].update(device="cuda", base_model=run["base_model"])
         self.runs.append(run)
         return run
 
@@ -60,6 +65,8 @@ class RunTests(BarrackPage):
         rows = [summary(run) for run in self.runs]
         active = next((r for r in rows if "stop" in r["actions"]), None)
         route.fulfill(json=dict(ready=not self.reason, reason=self.reason, active=active,
+                                device=None if self.reason else self.main["device"],
+                                base_model=None if self.reason else self.main["base_model"],
                                 runs=rows[offset:offset+20],
                                 next=rows[offset+19]["run_id"] if len(rows) > offset+20 else None))
 
@@ -78,6 +85,7 @@ class RunTests(BarrackPage):
         task.update(status="awaiting_review", actions=["merge"])
         self.show()
         expect(self.find("#availability")).to_contain_text(LITERAL)
+        expect(self.find("#trainDevice")).to_be_empty()
         expect(self.train).to_be_disabled()
         expect(self.find("#results img")).to_have_count(0)
         self.reason = None
@@ -276,6 +284,73 @@ class RunTests(BarrackPage):
         expect(self.find("#values tbody tr")).to_have_count(3)
         expect(self.find("#values tbody tr").last).to_contain_text("101")
 
+    def test_gpu_queue_phone_and_stop(self):
+        self.page.set_viewport_size({"width": 390, "height": 844})
+        self.main.update(device="cuda", base_model="M"*64)
+        self.add(device="cuda", base_model="W"*64, status="queued", actions=["stop"],
+                 validation=None, weights=None, split=None, metrics=[], metrics_count=0)
+        self.add()
+        self.show()
+        expect(self.find("#trainDevice")).to_have_text("Graphics card · " + "M"*64)
+        expect(self.find("#activeRun")).to_have_text("Queued · aaaaaaaa · Graphics card · " + "W"*64)
+        expect(self.rows.first).to_contain_text("Graphics card · " + "W"*64)
+        expect(self.rows.last).to_contain_text("CPU")
+        expect(self.find("#runError")).to_be_empty()
+        expect(self.find("#runNotice")).to_be_empty()
+        self.find("#snapshot summary").filter(has_text="Run details").press("Enter")
+        expect(self.find("#runInfo")).not_to_contain_text("Sampled peak")
+        for selector in ("#barrack", "#runBar", "#runInfo", "#runList"):
+            self.assertTrue(self.find(selector).evaluate("el => el.scrollWidth <= el.clientWidth"), selector)
+        self.stop_job("training")
+
+    def test_undated_adapter(self):
+        self.add(device="cuda", base_model="Base", split=None, prior_finals=0, actions=[],
+                 config=dict(data="synthetic", settings={}), released="2025-04-29")
+        self.show()
+        expect(self.find("#runInfo")).to_contain_text("Base model released 2025-04-29")
+        expect(self.find("#runInfo")).not_to_contain_text("cannot prove")
+
+    def test_adapter_details_and_final_warning(self):
+        run = self.add(device="cuda", base_model="Qwen3-8B-4bit", released="2025-04-29",
+                       model_id="e"*64, peak_vram_mib=12600)
+        self.show()
+        expect(self.find("#trainDevice")).to_have_text("CPU")
+        self.find("#snapshot summary").filter(has_text="Run details").press("Enter")
+        warning = ("cannot prove what the base model has read", "predates the events")
+        for text in ("Graphics card · Qwen3-8B-4bit", "8 GiB RAM", "14 GiB video memory above idle",
+                     "Sampled peak video memory", "12600 MiB", "e"*64, "2025-04-29",
+                     "Adapter weights 2048 bytes", *warning):
+            expect(self.find("#runInfo")).to_contain_text(text)
+        messages = []
+        self.page.once("dialog", lambda d: messages.append(d.message) or d.dismiss())
+        self.final.click()
+        for text in (*warning, run["run_id"], SPLIT["final_start"], SPLIT["end"], "dates: 3", "independent check"):
+            self.assertIn(text, messages[0])
+
+    def test_gpu_errors_and_standalone_weights(self):
+        def reject(route):
+            if route.request.method == "GET":
+                return self.listing(route)
+            route.fulfill(status=409, json=dict(error=dict(code=code, message=code + LITERAL)))
+
+        self.main.update(device="cuda")
+        self.add(device="cuda", final=dict(final_job("failed"), error=dict(code="model_changed",
+                 message="Base changed.")), actions=[], peak_vram_mib=0)
+        self.add(device="cuda", status="failed", actions=[], validation=None, weights=None,
+                 error=dict(code="gpu_busy", message="Card busy."))
+        self.page.route(self.base, reject)
+        self.show()
+        expect(self.find("#trainDevice")).to_have_text("Graphics card")
+        expect(self.find("#runError")).to_have_text("Base changed.")
+        expect(self.find("#runInfo")).to_contain_text("Weights 2048 bytes")
+        expect(self.find("#runInfo")).to_contain_text("0 MiB")
+        expect(self.find("#runInfo")).not_to_contain_text("release date")
+        self.rows.last.press("Enter")
+        expect(self.find("#runError")).to_have_text("Card busy.")
+        for code in ("gpu_unavailable", "model_missing", "invalid_model", "model_changed"):
+            self.train.click()
+            expect(self.find("#runNotice")).to_have_text(code + LITERAL)
+
     def test_phone_output_and_details(self):
         self.page.set_viewport_size({"width": 320, "height": 700})
         self.add(output="cpuinfo warning " + LITERAL, truncated=True, final=final_job("completed", -2), actions=[])
@@ -284,7 +359,7 @@ class RunTests(BarrackPage):
         expect(self.find("#scores")).to_have_text("Validation 0 · Final -2")
         for name in ("Run details", "Settings", "Training output"):
             self.find("#snapshot summary").filter(has_text=name).press("Enter")
-        for text in ("CPU", "Attempt 2", "a"*40, "2048 bytes", "b"*64, *SPLIT.values()):
+        for text in ("CPU", "6 GiB RAM", "Weights 2048 bytes", "Attempt 2", "a"*40, "2048 bytes", "b"*64, *SPLIT.values()):
             expect(self.find("#runInfo")).to_contain_text(text)
         expect(self.find("#output")).to_contain_text("cpuinfo warning " + LITERAL)
         expect(self.find("#diagnostics summary")).to_contain_text("truncated")
@@ -345,6 +420,7 @@ class RunTests(BarrackPage):
         self.final.click()
         for text in (run["run_id"], SPLIT["final_start"], SPLIT["end"], "dates: 3", "independent check"):
             self.assertIn(text, messages[0])
+        self.assertNotIn("release date", messages[0])
         self.assertFalse(self.posts)
         self.page.once("dialog", lambda d: d.accept())
         self.final.click()

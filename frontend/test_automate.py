@@ -43,7 +43,8 @@ class AutomateTests(BarrackPage):
     def listing(self, route):
         rows = [training.summary(r) for r in self.runs]
         active = next((r for r in rows if "stop" in r["actions"]), None)
-        route.fulfill(json=dict(ready=True, reason=None, runs=rows, active=active, next=None))
+        route.fulfill(json=dict(ready=True, reason=None, device="cpu", base_model=None,
+                                runs=rows, active=active, next=None))
 
     def snapshot(self, route):
         self.assertEqual(route.request.method, "GET")
@@ -141,6 +142,16 @@ class AutomateTests(BarrackPage):
         expect(self.state).to_contain_text("apple · task · awaiting review")
         expect(self.toggle).to_be_enabled()
         expect(self.find("#openOwner")).to_be_hidden()
+
+    def test_gpu_pauses(self):
+        codes = ("gpu_unavailable", "model_missing", "invalid_model", "model_changed")
+        pauses = [dict(code=code, message=code + training.LITERAL, model=None,
+                       reset_at=None, check_at=None) for code in codes]
+        self.on("paused", actions=["resume", "off"], pauses=pauses)
+        self.show()
+        for pause in pauses:
+            expect(self.state).to_contain_text(pause["message"])
+        expect(self.find("#resumeAuto")).to_be_enabled()
 
     def test_pause_countdown_usage_and_reservations(self):
         training.RunTests.add(self)
