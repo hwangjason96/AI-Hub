@@ -41,6 +41,7 @@ Each neural network is its own project with its own Git repo, reached through a 
 - **Plus circle:** always first. It asks for a name, a goal and how to score the network, then starts a “build” task.
 - **Project circles:** each shows a letter and a color. No two projects share the same pair.
 - **Opening a circle:** shows that network’s current task, training results and past runs. Requests typed there are “modify” tasks for that network.
+- **Archive:** hides a network’s circle and keeps its files. The hub never deletes a finished repo.
 
 ### Workflow
 
