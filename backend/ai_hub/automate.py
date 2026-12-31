@@ -452,6 +452,8 @@ class Automate:
         reading = self.store.usage()[model]
         if reading["status"] in ("overage", "sign_in_required"):
             return [(reading["status"], model, None)]
+        if reading["status"] == "limit_reached" and not reading["weekly"]:
+            return [("limit_reached", model, reset_at)]
         if reading["status"] == "unknown" or not reading["weekly"]:
             return [("usage_unknown", model, None)]
         found = []
@@ -480,7 +482,9 @@ class Automate:
             return [("weekly_cap", name, weekly["reset_at"])]
         if short and short["used_percent"] >= 100:
             return [("limit_reached", name, short["reset_at"])]
-        if reading["status"] == "limit_reached" and recent:
+        over = any(w and w["used_percent"] >= 100 and not self._window(w)
+                   for w in (reading["weekly"], reading["five_hour"]))  # fmt: skip
+        if reading["status"] == "limit_reached" and recent and not over:
             return [("limit_reached", name, None)]
         return []
 

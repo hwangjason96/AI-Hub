@@ -584,6 +584,22 @@ class QuotaTest(AutoCase):
         self.assertEqual((await self.cycles(project_id, 2))[-1]["outcome"], "kept")
         self.assertGreaterEqual(self.probes, 1)
 
+    async def test_a_limit_is_looked_at_again_right_at_its_reset(self):
+        project_id = await self.trainable()
+        full = usage.reading({"used_percent": 20.0, "reset_at": at(3600)},
+                             {"used_percent": 100.0, "reset_at": (reset := at(1))})  # fmt: skip
+        with patch.object(automate, "CHECK", 1800):
+            self.hub.store.save_usage("claude", full)
+            await self.on(project_id)
+            found = await self.paused(project_id, "limit_reached")
+            self.assertEqual(found["setting"]["pauses"][0]["check_at"], reset)
+            self.assertEqual((await self.cycles(project_id, 2))[1]["outcome"], "kept")
+            await self.off(project_id)
+            # Turned away without any figures, but with a time.
+            self.hub.store.db.execute("DELETE FROM usage")
+            self.hub.store.save_usage("claude", usage.reading(None, None, "limit_reached"))
+            self.assertEqual(self.hub.automate._limits("claude", reset), [("limit_reached", "claude", reset)])
+
     def test_readings(self):
         codex = usage.codex({
             "primary": {"usedPercent": 32, "windowDurationMins": 300, "resetsAt": 1798747824},
