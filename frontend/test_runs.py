@@ -514,25 +514,36 @@ class RunTests(BarrackPage):
         expect(self.find("#scores")).to_contain_text("Final 1.5")
         self.assertGreater(len(self.pages), count)
 
-    def test_lost_stop_never_targets_later_final(self):
+    def test_lost_stop_retry_reuses_training_request(self):
         run = self.add(status="training", actions=["stop"])
 
         def stop(route):
             self.posts.append(route.request.post_data_buffer)
             if len(self.posts) == 1:
-                run.update(status="completed", version=6, final=final_job("scoring_final"))
                 return route.abort()
+            run.update(status="completed", version=6, final=final_job("scoring_final"))
             route.fulfill(status=409, json={"error": dict(code="action_not_allowed", message="Already finished")})
 
         self.page.route("**/stop", stop)
         self.show()
         self.stop.click()
-        expect(self.find("#activeRun")).to_contain_text("Scoring final")
         self.find("#retryRun").click()
+        expect(self.find("#activeRun")).to_contain_text("Scoring final")
         expect(self.find("#runNotice")).to_contain_text("Already finished")
         self.assertEqual(self.posts, [self.posts[0]]*2)
         self.assertEqual(json.loads(self.posts[1])["target"], "training")
         expect(self.stop).to_be_enabled()
+
+    def test_uncertain_training_stop_clears_when_final_starts(self):
+        run = self.add(status="training", actions=["stop"])
+        self.page.route("**/stop", lambda route: route.abort())
+        self.show()
+        self.stop.click()
+        expect(self.find("#retryRun")).to_be_visible()
+        run.update(status="completed", version=6, final=final_job("scoring_final"))
+        expect(self.find("#activeRun")).to_contain_text("Scoring final")
+        expect(self.find("#retryRun")).to_be_hidden()
+        self.stop_job("final")
 
     def test_backoff_and_reconnect(self):
         self.add(status="training", actions=["stop"])

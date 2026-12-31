@@ -59,7 +59,10 @@ export function initRuns(api) {
     current.versions.set(run.run_id, run.version)
     if (!current.sending) {
       const { pending, stopping } = current
-      if (stopping?.id === run.run_id && !run.actions.includes('stop')) current.stopping = null
+      if (stopping?.id === run.run_id &&
+          (stopping.target !== targetOf(run) || !run.actions.includes('stop'))) {
+        current.stopping = null
+      }
       if (pending?.id === run.run_id) {
         const { action_id, version } = pending.body
         const accepted = !version || run.final?.action_id === action_id
