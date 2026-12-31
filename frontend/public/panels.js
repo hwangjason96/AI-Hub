@@ -53,7 +53,7 @@ const panels = models.map((name, index) => {
   return { name, key: panel.id, history, status, idle, caption }
 })
 
-function sources(node, text) {
+export function sources(node, text) {
   let start = 0
   for (const match of text.matchAll(/\bhttps?:\/\/[^\s<>"'\\]+/giu)) {
     let raw = match[0].replace(/[.,!?;:\]}]+$/, '')

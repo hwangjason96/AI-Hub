@@ -263,6 +263,7 @@ function switchModule(chat) {
   $('#llm').setAttribute('aria-pressed', chat)
   $('#training').setAttribute('aria-pressed', !chat)
   document.title = 'AI-Hub · ' + (chat ? 'LLM Chat' : 'Training Barrack')
+  barrack.resume()
   if (!chat) barrack.refresh()
   resume()
 }

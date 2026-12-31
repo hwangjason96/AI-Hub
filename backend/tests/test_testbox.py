@@ -1,6 +1,7 @@
 import subprocess
 import tempfile
 import textwrap
+import time
 import unittest
 from pathlib import Path
 
@@ -21,11 +22,15 @@ class BoxTest(unittest.IsolatedAsyncioTestCase):
         self.box = TestBox(config)
 
     def tearDown(self):
-        left = subprocess.run(
-            ["systemctl", "--user", "list-units", "--no-legend", f"{self.box.prefix}*"],
-            env=user_bus(), capture_output=True, text=True,
-        ).stdout  # fmt: skip
-        self.assertEqual(left.strip(), "")
+        for _ in range(30):  # systemd forgets an ended scope a moment later
+            left = subprocess.run(
+                ["systemctl", "--user", "list-units", "--no-legend", f"{self.box.prefix}*"],
+                env=user_bus(), capture_output=True, text=True,
+            ).stdout  # fmt: skip
+            if not left.strip():
+                return
+            time.sleep(0.1)
+        self.fail(left)
 
     def write(self, body, name="tests/test_a.py", head="import unittest\n"):
         path = self.source / name

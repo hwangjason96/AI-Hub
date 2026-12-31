@@ -1,3 +1,5 @@
+import { initTasks } from './tasks.js'
+
 const $ = selector => document.querySelector(selector)
 const form = $('#create')
 const submit = $('#submitProject')
@@ -22,6 +24,7 @@ function draft() {
 }
 
 export function initBarrack(api) {
+  const tasks = initTasks(api)
   let blocked = false
   let selected = null
   let selection = 0
@@ -43,6 +46,7 @@ export function initBarrack(api) {
 
   function block() {
     blocked = true
+    tasks.block()
     $('#projectStatus').textContent = ''
     $('#projectListStatus').textContent = ''
     $('#createStatus').textContent = ''
@@ -50,6 +54,7 @@ export function initBarrack(api) {
   }
 
   function select(id) {
+    tasks.close()
     selected = id
     selection++
     $('#projectStatus').textContent = ''
@@ -62,8 +67,11 @@ export function initBarrack(api) {
 
   function show(project) {
     const { name, goal, score, current_task } = project
-    const label = value => value[0].toUpperCase() + value.slice(1).replaceAll('_', ' ')
-    $('#currentTask').textContent = label(current_task.type) + ' · ' + label(current_task.status)
+    if (current_task.project_id !== project.project_id) {
+      $('#projectStatus').textContent = 'Could not load this project’s task. Select the project again.'
+      return
+    }
+    tasks.open(project.project_id, current_task)
     $('#projectName').textContent = name
     $('#goal').textContent = goal
     $('#score').textContent = score.metric + ' · ' + score.direction + ' is better · Margin ' + score.margin
@@ -77,7 +85,7 @@ export function initBarrack(api) {
     $('#projectStatus').textContent = 'Loading project…'
     try {
       const project = await api('projects/' + id, AbortSignal.timeout(12000))
-      if (blocked || version !== selection) return
+      if (blocked || version !== selection || project.project_id !== id) return
       $('#projectStatus').textContent = ''
       show(project)
     } catch (error) {
@@ -172,11 +180,13 @@ export function initBarrack(api) {
       refresh()
     } catch (error) {
       if (!blocked && selected === id)
-        $('#projectStatus').textContent = error.code ? error.message : 'Archive unconfirmed. Try Archive again.'
+        $('#projectStatus').textContent = error.code === 'project_busy'
+          ? 'Finish the current task before archiving this project.'
+          : error.code ? error.message : 'Archive unconfirmed. Try Archive again.'
     } finally {
       archiving.delete(id)
       controls()
     }
   }
-  return { refresh, block }
+  return { refresh, block, resume: tasks.resume }
 }

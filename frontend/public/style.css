@@ -29,8 +29,8 @@ header { display: flex; gap: 10px; align-items: center; min-height: 76px; font-s
 .brand { color: var(--green); width: 30px; height: 30px; stroke-width: 2.6 }
 #menu, #close { display: none; width: 44px }
 #close { margin-left: auto; font-size: 26px }
-#new, #send, [aria-pressed=true] { background: var(--green); color: white }
-:is(#new, #send, [aria-pressed=true]):enabled:hover { background: #094a3d }
+#new, .send, [aria-pressed=true] { background: var(--green); color: white }
+:is(#new, .send, [aria-pressed=true]):enabled:hover { background: #094a3d }
 #new span { font: 22px sans-serif }
 h2, .you { color: var(--muted); text-transform: uppercase; font-size: 11px; font-weight: 650; letter-spacing: 1.3px }
 h2 { margin: 30px 10px 10px }
@@ -44,7 +44,7 @@ h2 { margin: 30px 10px 10px }
 h1 { font-size: inherit; margin: 0; white-space: nowrap }
 #title { border-left: 1px solid #c6cfc9; padding-left: 14px; margin-left: 4px; font-size: 14px; letter-spacing: 0; color: var(--muted) }
 #panels { flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 14px }
-article, #composer { border-radius: 17px; background: white; border: 1px solid var(--line); box-shadow: 0 2px 4px #14352b06 }
+article, .composer { border-radius: 17px; background: white; border: 1px solid var(--line); box-shadow: 0 2px 4px #14352b06 }
 article { min-height: 0; display: flex; flex-direction: column; --accent: #b95128 }
 #gpt { --accent: #10826c }
 #gemini { --accent: #5062c6 }
@@ -65,10 +65,10 @@ a { color: #324fbd }
 #notice button { display: inline-flex; color: var(--green); text-decoration: underline }
 #access { background: #fff0dc; padding: 8px }
 form { margin-top: 16px }
-#composer { display: flex; align-items: flex-end; padding: 12px; gap: 10px; border-color: #cbd5ce }
-#composer:focus-within { border-color: var(--green); box-shadow: 0 0 0 2px #11604f20 }
-#composer textarea { flex: 1; min-width: 0; resize: none; outline: none !important; border: 0; padding: 4px; font-size: 16px; background: transparent }
-#send { padding: 0 16px }
+.composer { display: flex; align-items: flex-end; padding: 12px; gap: 10px; border-color: #cbd5ce }
+.composer:focus-within { border-color: var(--green); box-shadow: 0 0 0 2px #11604f20 }
+.composer textarea { flex: 1; min-width: 0; resize: none; outline: none !important; border: 0; padding: 4px; font-size: 16px; background: transparent }
+.send { padding: 0 16px }
 form p { text-align: center; font-size: 12px; color: var(--muted); margin: 9px 0 12px }
 #modules { display: flex; justify-content: center; gap: 12px; border-top: 1px solid var(--line); padding: 9px 0 max(9px,env(safe-area-inset-bottom)); background: white }
 #modules button { height: 76px; width: 76px; flex-direction: column; font-size: 12px; line-height: 1.1; gap: 6px; border: 1px solid var(--line); border-radius: 15px }
@@ -89,8 +89,8 @@ form p { text-align: center; font-size: 12px; color: var(--muted); margin: 9px 0
   .idle svg { width: 42px; height: 42px }
   form { margin-top: 8px }
   form p { margin: 6px 4px; font-size: 11px }
-  #composer { padding: 6px }
-  #send { padding: 0 10px; gap: 4px }
+  .composer { padding: 6px }
+  .send { padding: 0 10px; gap: 4px }
   #modules { padding-top: 5px; padding-bottom: max(5px,env(safe-area-inset-bottom)) }
   #modules button { width: 62px; height: 62px; gap: 3px; font-size: 11px }
 }
@@ -110,7 +110,7 @@ form p { text-align: center; font-size: 12px; color: var(--muted); margin: 9px 0
 #barrack h1 { font-size: 22px; white-space: normal }
 #welcome { margin-top: 15vh; text-align: center }
 #welcome p, #projectListStatus { color: var(--muted) }
-#create, #tasks section { background: white; border: 1px solid var(--line); border-radius: 17px; padding: 20px }
+#create, #past, #tasks section { background: white; border: 1px solid var(--line); border-radius: 17px; padding: 20px }
 #create { max-width: 540px; margin: 16px auto }
 #create fieldset { min-width: 0; display: grid; gap: 12px; border: 0; margin: 16px 0; padding: 0 }
 #create label { font-weight: 550 }
@@ -125,8 +125,28 @@ form p { text-align: center; font-size: 12px; color: var(--muted); margin: 9px 0
 #project p { white-space: pre-wrap; margin: 0 }
 #tasks { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 14px; margin-top: 24px }
 #tasks section { min-height: 140px }
-#tasks section:last-child { grid-column: 1 / -1 }
-#tasks h2 { color: inherit; text-transform: none; letter-spacing: normal; font-weight: bold; margin: 0 0 12px; font-size: 17px }
+#past { margin-top: 16px }
+#past h2, #tasks h2 { color: inherit; text-transform: none; letter-spacing: normal; font-weight: bold; margin: 0 0 12px; font-size: 17px }
 @media (max-width: 740px) {
   #tasks { grid-template-columns: minmax(0,1fr) }
+}
+#goal { max-height: 8em; overflow: auto }
+#currentTask { font-weight: 650; color: var(--green) }
+#taskInfo, #pollStatus, #modifyStatus { color: var(--muted); font-size: 14px }
+#project #modifyStatus { margin-top: 6px }
+#artifacts { margin-top: 12px }
+#artifacts details { border-top: 1px solid var(--line) }
+#artifacts summary { cursor: pointer; padding: 11px 0; font-weight: 550 }
+#artifacts pre {
+  margin: 0 0 12px; padding: 12px; background: #f4f7f4; border-radius: 10px;
+  max-height: 42dvh; overflow: auto; white-space: pre-wrap; font: inherit;
+}
+#artifacts pre.code { font: 13px/1.6 monospace; white-space: pre }
+#decisions { display: flex; flex-wrap: wrap; gap: 8px }
+#decisions button, #retryTask, #retryModify { padding: 0 14px; color: var(--green); border: 1px solid var(--line) }
+#decisions .danger, #decisionStatus { color: #993e21 }
+#decisions button:not(.danger) { background: var(--green); color: white }
+@media (max-width: 740px) {
+  #tasks section { padding: 14px }
+  #modify svg { display: none }
 }

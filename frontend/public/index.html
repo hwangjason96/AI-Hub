@@ -39,9 +39,9 @@
           <button type="button" id="retry" hidden>Retry</button>
           <button type="button" id="carry" hidden>New chat with draft</button>
         </div>
-        <div id="composer">
+        <div id="composer" class="composer">
           <textarea aria-label="Prompt" rows="2" placeholder="Ask all three models…" required></textarea>
-          <button id="send" disabled>Send <svg viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7"/></svg></button>
+          <button id="send" class="send" disabled>Send <svg viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7"/></svg></button>
         </div>
         <p>AI can make mistakes. The models can’t see each other’s answers.</p>
       </form>
@@ -82,14 +82,32 @@
     <section id="project" hidden>
       <header><h1 id="projectName"></h1><button id="archive">Archive</button></header>
       <h2>Goal</h2>
-      <p id="goal"></p>
+      <p id="goal" tabindex="0"></p>
       <h2>Score</h2>
       <p id="score"></p>
       <div id="tasks">
-        <section><h2>Current task</h2><p id="currentTask"></p></section>
+        <section>
+          <h2>Current task</h2>
+          <p id="currentTask" role="status"></p>
+          <p id="taskInfo" role="status"></p>
+          <p id="taskError" class="failed" role="status"></p>
+          <div id="artifacts"></div>
+          <div id="decisions"></div>
+          <p id="pollStatus" role="status"></p>
+          <p id="decisionStatus" role="status"></p>
+          <button id="retryTask" hidden>Retry</button>
+        </section>
         <section><h2>Training results</h2></section>
-        <section><h2>Past runs</h2></section>
       </div>
+      <form id="modify">
+        <div class="composer">
+          <textarea aria-label="Modify project" aria-describedby="modifyStatus" rows="2" placeholder="Describe a change…" required></textarea>
+          <button class="send" disabled>Modify <svg viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7"/></svg></button>
+        </div>
+        <p id="modifyStatus" role="status"></p>
+        <button type="button" id="retryModify" hidden>Retry</button>
+      </form>
+      <section id="past"><h2>Past runs</h2></section>
     </section>
   </main>
   <nav id="modules" aria-label="Modules">

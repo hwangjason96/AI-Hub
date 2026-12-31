@@ -11,12 +11,17 @@ ORIGIN = "http://localhost:8787"
 
 
 def project(name, color="#104f42"):
-    return dict(project_id=str(uuid4()), name=name, letter=name[0].upper(), color=color,
+    pid = str(uuid4())
+    return dict(project_id=pid, name=name, letter=name[0].upper(), color=color,
                 goal="<b>Forecast</b>", score=dict(metric="<i>loss</i>", direction="lower", margin=.25),
-                current_task=dict(type="build", text="<b>Forecast</b>", status="not_started"))
+                current_task=dict(type="build", text="<b>Forecast</b>", status="not_started",
+                                  task_id=str(uuid4()), project_id=pid, version=1, calls=0,
+                                  step=None, round=0, steps=[], actions=["start", "cancel"],
+                                  waiting_on=None, plan=None, critique=None, diff=None,
+                                  tests=None, audit=None, error=None, tag=None))
 
 
-class BarrackTests(unittest.TestCase):
+class BarrackPage(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.engine = sync_playwright().start()
@@ -50,7 +55,7 @@ class BarrackTests(unittest.TestCase):
     def route(self, route):
         request = route.request
         path = request.url.removeprefix(ORIGIN)
-        if path in ("/", "/app.js", "/panels.js", "/barrack.js", "/style.css"):
+        if path in ("/", "/app.js", "/panels.js", "/tasks.js", "/barrack.js", "/style.css"):
             return route.fulfill(path=PUBLIC / (path[1:] or "index.html"),
                                  headers={"Referrer-Policy": "no-referrer"})
         if path == "/api/chats":
@@ -73,12 +78,14 @@ class BarrackTests(unittest.TestCase):
             item = request.post_data_json
             created = project(item["name"], "#273486")
             created.update(item)
-            created["current_task"]["text"] = item["goal"]
+            created["current_task"].update(text=item["goal"], project_id=item["project_id"])
             self.projects.append(created)
             self.projects.sort(key=lambda p: p["name"].lower())
             return route.fulfill(status=201, json=created)
         for p in self.projects:
             base = "/api/projects/" + p["project_id"]
+            if path == "/api/tasks/" + p["current_task"]["task_id"]:
+                return route.fulfill(json=p["current_task"])
             if path == base:
                 return route.fulfill(json=p)
             if path == base + "/archive":
@@ -89,6 +96,8 @@ class BarrackTests(unittest.TestCase):
                 return route.fulfill(json={"archived": True})
         route.abort()
 
+
+class BarrackTests(BarrackPage):
     def field(self, name):
         return self.find(f"#create [name={name}]")
 
@@ -113,8 +122,9 @@ class BarrackTests(unittest.TestCase):
         expect(self.find("#goal")).to_have_text("<b>Forecast</b>")
         expect(self.find("#score")).to_have_text("<i>loss</i> · lower is better · Margin 0.25")
         expect(self.find("#project b, #project i")).to_have_count(0)
-        expect(self.find("#tasks section")).to_have_text(
-            ["Current taskBuild · Not started", "Training results", "Past runs"])
+        expect(self.find("#tasks h2, #past h2")).to_have_text(
+            ["Current task", "Training results", "Past runs"])
+        expect(self.find("#currentTask")).to_have_text("Build · Not started")
         self.assertTrue(self.page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
         self.page.once("dialog", lambda dialog: dialog.dismiss())
         self.find("#archive").click()
@@ -130,9 +140,9 @@ class BarrackTests(unittest.TestCase):
         expect(self.find("#circles button")).to_have_accessible_name("apple")
 
     def test_task_uses_project_payload(self):
-        self.projects[0]["current_task"].update(type="modify", status="in_progress")
+        self.projects[0]["current_task"].update(type="modify", status="queued", actions=["cancel"])
         self.find("#circles button").first.click()
-        expect(self.find("#currentTask")).to_have_text("Modify · In progress")
+        expect(self.find("#currentTask")).to_have_text("Modify · Queued")
 
     def test_refresh_clears_missing_selection(self):
         self.find("#circles button").first.click()

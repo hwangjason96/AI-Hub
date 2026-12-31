@@ -1,0 +1,284 @@
+import { sources } from './panels.js'
+
+const $ = selector => document.querySelector(selector)
+const input = $('#modify textarea')
+const submit = $('#modify .send')
+const terminal = new Set(['merged', 'rejected', 'discarded', 'cancelled', 'failed'])
+const labels = {
+  start: 'Start build', approve: 'Approve plan', reject: 'Reject plan',
+  fix: 'Fix findings', merge: 'Merge', discard: 'Discard changes',
+  wait: 'Wait for reset', resume: 'Resume', cancel: 'Cancel task',
+}
+const destructive = new Set(['reject', 'discard', 'cancel'])
+const model = { gpt: 'GPT', claude: 'Claude', gemini: 'Gemini' }
+const label = value => value[0].toUpperCase() + value.slice(1).replaceAll('_', ' ')
+const round = n => n ? 'Fix round ' + n : 'Initial round'
+
+function write(selector, text) {
+  const node = $(selector)
+  if (node.textContent !== text) node.textContent = text
+}
+
+function problem(error) {
+  if (!error) return ''
+  return (error.model ? model[error.model] + ' · ' : '') + error.message +
+    (error.reset_at ? '\nResets ' + new Date(error.reset_at).toLocaleString() : '')
+}
+
+// Keep each disclosure and its scroll container alive across revisions.
+function section(name) {
+  const details = document.createElement('details')
+  const summary = document.createElement('summary')
+  const body = document.createElement('pre')
+  body.tabIndex = 0
+  body.setAttribute('aria-label', name)
+  if (name === 'Diff' || name === 'Tests') body.className = 'code'
+  details.append(summary, body)
+  $('#artifacts').append(details)
+  let previous
+  return (text, caption = name) => {
+    if (caption && summary.textContent !== caption) summary.textContent = caption
+    if (previous === text) return
+    previous = text
+    details.hidden = text == null
+    const top = body.scrollTop
+    const left = body.scrollLeft
+    if (name === 'Critique' && text) {
+      body.replaceChildren()
+      sources(body, text)
+    } else body.textContent = text
+    body.scrollTop = top
+    body.scrollLeft = left
+  }
+}
+
+function review() {
+  $('#artifacts').replaceChildren()
+  const request = section('Request')
+  const progress = section('Steps')
+  const proposal = section('Plan')
+  const critique = section('Critique')
+  const diff = section('Diff')
+  const tests = section('Tests')
+  const audit = section('Audit')
+  return task => {
+    const { plan, waiting_on, steps, tests: run, audit: report } = task
+    write('#currentTask', [label(task.type), label(task.status), task.step && label(task.step),
+      task.round && round(task.round)].filter(Boolean).join(' · '))
+    write('#taskInfo', [
+      task.calls + ' of 11 calls',
+      waiting_on && 'Waiting on ' + waiting_on.name + ' · ' + label(waiting_on.status),
+      task.tag && 'Tag: ' + task.tag,
+    ].filter(Boolean).join('\n'))
+    write('#taskError', problem(task.error))
+    request(task.text)
+    progress(steps.length ? steps.map(s => [
+      round(s.round), label(s.step), model[s.model], label(s.status), problem(s.error),
+    ].filter(Boolean).join(' · ')).join('\n') : null, 'Steps (' + steps.length + ')')
+    proposal(plan && [
+      'Summary\n' + plan.summary, 'API\n' + (plan.api ?? 'Unchanged'),
+      'Compute\n' + (plan.compute ?? 'Unchanged'), 'Visual\n' + (plan.visual ?? 'Unchanged'),
+      'Risks\n' + (plan.risks.map(r => '• ' + r).join('\n') || 'None listed'),
+    ].join('\n\n'))
+    critique(task.critique)
+    diff(task.diff === '' ? 'No changes' : task.diff)
+    tests(run && (run.output || 'No output'), run && [
+      'Tests', label(run.status), run.reason && label(run.reason),
+      run.exit_code != null && 'Exit ' + run.exit_code, run.truncated && 'Output truncated',
+    ].filter(Boolean).join(' · '))
+    audit(report && (report.findings.map(f => [
+      [label(f.severity), label(f.layer), f.path].filter(Boolean).join(' · '),
+      f.message, f.fix && 'Suggested fix: ' + f.fix,
+    ].filter(Boolean).join('\n')).join('\n\n') || 'No findings'),
+    report && 'Audit · ' + label(report.verdict) + ' · Findings: ' + report.findings.length)
+  }
+}
+
+export function initTasks(api) {
+  const projects = new Map()
+  let current, blocked = false
+  let timer, controller, render, displayed
+
+  function controls() {
+    if (!current) return
+    const { task, draft, pending, sending, message, modifying, refreshing } = current
+    const locked = blocked || sending || !!pending || refreshing
+    const busy = !task || !terminal.has(task.status)
+    const long = [...draft].length > 16000
+    if (input.value !== draft) input.value = draft
+    input.disabled = !blocked && (busy || (refreshing && modifying))
+    input.readOnly = blocked || !!(modifying && (sending || pending))
+    submit.disabled = locked || busy || long || !draft.trim()
+    for (const button of $('#decisions').children) button.disabled = locked
+    $('#retryTask').hidden = blocked || sending || !pending || modifying
+    $('#retryModify').hidden = blocked || sending || !pending || !modifying
+    const status = blocked ? '' : sending ? 'Sending…' : refreshing ? 'Refreshing task…' : message
+    write('#decisionStatus', modifying ? '' : status)
+    write('#modifyStatus', [modifying && status, busy ? 'Finish the current task before modifying this project.'
+      : long ? 'Shorten the request to 16,000 characters.' : ''].filter(Boolean).join(' '))
+  }
+
+  function display(task) {
+    if (displayed?.task_id !== task.task_id) render = review()
+    if (displayed !== task) render(task)
+    if (!displayed || displayed.actions.join() !== task.actions.join()) {
+      $('#decisions').replaceChildren(...task.actions.map(action => {
+        const button = document.createElement('button')
+        button.textContent = labels[action]
+        if (destructive.has(action)) button.className = 'danger'
+        button.onclick = () => {
+          const { task_id, version } = displayed
+          if (destructive.has(action) && !confirm(labels[action] + '?')) return
+          send(current, 'tasks/' + task_id + '/actions', { action_id: crypto.randomUUID(), version, action })
+        }
+        return button
+      }))
+    }
+    displayed = task
+    controls()
+  }
+
+  function stop() {
+    clearTimeout(timer)
+    controller?.abort()
+    controller = null
+  }
+
+  function visible() {
+    return current && !blocked && !document.hidden && !$('#barrack').hidden
+  }
+
+  function schedule(delay) {
+    if (visible() && (current.refreshing || !terminal.has(current.task.status)))
+      timer = setTimeout(() => poll(delay), delay)
+  }
+
+  async function poll(delay = 1000) {
+    stop()
+    if (!visible()) return
+    const state = current
+    const read = controller = new AbortController()
+    const timeout = setTimeout(() => read.abort(), 12000)
+    try {
+      const task = state.reloadProject
+        ? (await api('projects/' + state.id, read.signal)).current_task
+        : await api('tasks/' + state.idToRead, read.signal)
+      if (controller !== read || !visible()) return
+      write('#pollStatus', '')
+      if (task.project_id === state.id && (state.reloadProject || task.task_id === state.idToRead)) {
+        const refreshing = state.refreshing
+        if (accept(state, task) && (refreshing || displayed !== state.task)) display(state.task)
+      }
+      schedule(1000)
+    } catch (error) {
+      if (controller !== read || !visible()) return
+      write('#pollStatus', error.code ? error.message : 'Connection lost. Reconnecting…')
+      if (!error.code) schedule(Math.min(30000, delay * 2))
+    } finally {
+      clearTimeout(timeout)
+    }
+  }
+
+  // A receipt can arrive before the corresponding snapshot, or after a newer poll.
+  function accept(state, task) {
+    if (state.floor && task.task_id === state.floor.task_id && task.version < state.floor.version) return false
+    // A project read can still show the previous task just after Modify.
+    if (state.floor && task.task_id !== state.floor.task_id && task.task_id === state.task.task_id) return false
+    if (task.task_id === state.task?.task_id && task.version < state.task.version) return false
+    if (task.task_id !== state.task?.task_id || task.version !== state.task.version) state.task = task
+    state.idToRead = task.task_id
+    state.floor = null
+    state.refreshing = state.reloadProject = false
+    return true
+  }
+
+  async function send(state, path, body) {
+    if (blocked || state.sending) return
+    state.sending = true
+    state.modifying = 'prompt' in body
+    // Save the task on screen as well as the request. A replay may refer
+    // to a task that has already been superseded in another tab.
+    state.pending ??= { path, body, original: state.task.task_id }
+    const { original } = state.pending
+    const taskId = body.task_id ?? original
+    controls()
+    try {
+      const receipt = await api(path, AbortSignal.timeout(15000), body)
+      if (receipt.task_id !== taskId ||
+          receipt.version !== (body.version ?? 0) + 1) throw new Error('Invalid receipt')
+      state.pending = null
+      state.message = ''
+      if (state.modifying && state.draft === body.prompt) state.draft = ''
+      if (state.task.task_id !== original && state.task.task_id !== taskId) return
+      state.floor = receipt
+      state.idToRead = receipt.task_id
+      state.refreshing = true
+    } catch (error) {
+      if (!error.code) {
+        const name = state.modifying ? 'Modify' : labels[body.action]
+        state.message = name + ' delivery uncertain. Retry sends the original request.'
+      } else {
+        state.pending = null
+        state.message = error.message
+        if (original === state.task.task_id && ['stale_task', 'action_not_allowed'].includes(error.code)) {
+          state.message = 'Task changed. Review the latest state and decide again.'
+          state.floor = { task_id: state.task.task_id, version: body.version + (error.code === 'stale_task' ? 1 : 0) }
+          state.refreshing = true
+        }
+        if (error.code === 'project_busy') {
+          state.message = 'This project already has an unfinished task.'
+          state.refreshing = state.reloadProject = true
+        }
+      }
+    } finally {
+      state.sending = false
+      if (current === state) {
+        controls()
+        if (state.refreshing) poll()
+      }
+    }
+  }
+
+  input.oninput = () => {
+    current.draft = input.value
+    if (current.modifying && !current.pending) current.message = ''
+    controls()
+  }
+  input.onkeydown = event => {
+    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+      event.preventDefault()
+      $('#modify').requestSubmit()
+    }
+  }
+  $('#modify').onsubmit = event => {
+    event.preventDefault()
+    if (!submit.disabled) send(current, 'projects/' + current.id + '/tasks',
+      { task_id: crypto.randomUUID(), prompt: current.draft })
+  }
+  $('#retryTask').onclick = $('#retryModify').onclick = () => {
+    const { path, body } = current.pending
+    send(current, path, body)
+  }
+
+  function open(id, task) {
+    current = projects.get(id) ?? { id, draft: '', message: '', sending: false }
+    projects.set(id, current)
+    const fresh = accept(current, task)
+    write('#pollStatus', '')
+    display(current.task)
+    if (fresh) schedule(1000)
+    else poll()
+  }
+
+  function resume() {
+    stop()
+    if (visible() && (current.refreshing || !terminal.has(current.task.status))) poll()
+  }
+  document.addEventListener('visibilitychange', resume)
+  window.addEventListener('pageshow', event => { if (event.persisted) resume() })
+  return {
+    open, resume,
+    close() { stop(); current = null },
+    block() { blocked = true; stop(); write('#pollStatus', ''); controls() },
+  }
+}
