@@ -150,10 +150,12 @@ that holds the slot for your decision.
 **Training check.** Automate also starts training before a merge and stops it at the first loss. Code
 that cannot train therefore goes to the audit and the fix rounds, not to `main`.
 
-**Weekly cap.** GPT and Gemini report their usage for free, Claude only with a call. Every Claude call
-is read for it. If the last reading is over five minutes old, one tiny call to a small model asks. A
-paused task gives up its slot. Once a change is merged, its training, score and undo go on during a
-pause, because they use no tokens and `main` should not hold an unscored version for days.
+**Weekly cap.** GPT and Gemini report their usage for free, Claude only with a call. Every Claude
+call is read for it. If the last reading is over five minutes old, one tiny call to a small model
+asks, unless the reading already forbids work: above the cap, at a limit, or after paid use, which
+only **Resume** clears. A paused task gives up its slot. Once a change is merged, its training,
+score and undo go on during a pause, because they use no tokens and `main` should not hold an
+unscored version for days.
 
 **What Automate tells the models** is built from a list of allowed fields. Nothing of the final month,
 no data ID and no message with a file name is on it.
