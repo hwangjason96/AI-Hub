@@ -10,6 +10,11 @@ data="$HOME/.local/share/ai-hub"
 
 mkdir -p "$data" "$HOME/.config/systemd/user"
 chmod 700 "$data"
+
+# What the tests of Barrack projects can import. CPU only, about 900 MB.
+[ -d "$data/test-venv" ] || python3 -m venv "$data/test-venv"
+"$data/test-venv/bin/pip" install -q --index-url https://download.pytorch.org/whl/cpu \
+    torch==2.16.0 numpy==2.5.5
 if [ ! -f "$data/config.env" ]; then
     host=$(tailscale status --json | python3 -c \
         'import json, sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))')

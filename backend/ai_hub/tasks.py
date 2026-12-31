@@ -1,0 +1,192 @@
+"""Barrack tasks in SQLite: the snapshot of the API, plus what the hub needs to resume.
+
+A task is one document. Fields starting with "_" stay private. Every visible change goes
+through save(), which raises the version.
+"""
+
+import json
+import uuid
+
+TERMINAL = {"merged", "rejected", "discarded", "cancelled", "failed"}
+WAITING_FOR_SLOT = {"not_started", "queued"}
+MAX_CALLS = 11
+MAX_ROUNDS = 2
+ACTIONS = ("start", "cancel", "approve", "reject", "fix", "merge", "discard", "wait", "resume")
+
+COLUMNS = ("task_id", "project_id", "type", "text", "status", "created_at", "updated_at", "version")
+EMPTY = {
+    "step": None, "round": 0, "calls": 0, "steps": [], "waiting_on": None, "plan": None,
+    "critique": None, "base": None, "head": None, "diff": None, "tests": None, "audit": None,
+    "tag": None, "error": None,
+}  # fmt: skip
+
+TABLES = """
+-- Decisions already accepted, for replays.
+CREATE TABLE IF NOT EXISTS actions (
+    action_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks,
+    version INTEGER NOT NULL,
+    action TEXT NOT NULL,
+    receipt INTEGER NOT NULL,
+    created_at TEXT NOT NULL);
+-- What happened, in order: attempts with their duration, replies, results and decisions.
+CREATE TABLE IF NOT EXISTS task_log (
+    id INTEGER PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks,
+    at TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    data TEXT NOT NULL);
+"""
+
+
+def layers_to_fix(doc: dict) -> set[str]:
+    return {f["layer"] for f in (doc["audit"] or {}).get("findings", [])}
+
+
+def allowed(doc: dict) -> list[str]:
+    status = doc["status"]
+    if status == "not_started":
+        return ["start", "cancel"]
+    if status == "queued":
+        return ["cancel"]
+    if status == "running":
+        return [] if doc["step"] == "merge" else ["cancel"]
+    if status == "awaiting_approval":
+        return ["approve", "reject"]
+    if status == "limit_reached":
+        return ["wait", "cancel"]
+    if status == "waiting_reset":
+        return ["cancel"]
+    if status == "sign_in_required":
+        return ["resume", "cancel"]
+    if status != "awaiting_review":
+        return []
+    actions, head = [], doc["head"]
+    tests, audit = doc["tests"] or {}, doc["audit"] or {}
+    layers = layers_to_fix(doc)
+    if layers and doc["round"] < MAX_ROUNDS and doc["calls"] + len(layers) + 1 <= MAX_CALLS:
+        actions.append("fix")
+    if (
+        doc["diff"]
+        and (tests.get("head"), tests.get("status")) == (head, "passed")
+        and (audit.get("head"), audit.get("verdict")) == (head, "pass")
+    ):
+        actions.append("merge")
+    return [*actions, "discard"]
+
+
+class Tasks:
+    def __init__(self, store):
+        self.store = store
+        self.db.executescript(TABLES)
+        have = {row[1] for row in self.db.execute("PRAGMA table_info(tasks)")}
+        for name, kind in (
+            ("updated_at", "TEXT"), ("version", "INTEGER NOT NULL DEFAULT 1"),
+            ("data", "TEXT NOT NULL DEFAULT '{}'"),
+        ):  # fmt: skip
+            if name not in have:
+                self.db.execute(f"ALTER TABLE tasks ADD COLUMN {name} {kind}")
+
+    @property
+    def db(self):
+        return self.store.db
+
+    def _doc(self, row) -> dict | None:
+        if not row:
+            return None
+        doc = {k: row[k] for k in COLUMNS}
+        doc["updated_at"] = doc["updated_at"] or doc["created_at"]
+        return doc | json.loads(json.dumps(EMPTY)) | json.loads(row["data"])
+
+    def _find(self, where: str, *values) -> dict | None:
+        return self._doc(self.db.execute(f"SELECT * FROM tasks WHERE {where} LIMIT 1", values).fetchone())
+
+    def load(self, task_id: str) -> dict | None:
+        return self._find("task_id = ?", task_id)
+
+    def latest(self, project_id: str) -> dict:
+        return self._find("project_id = ? ORDER BY rowid DESC", project_id)
+
+    def holder(self) -> dict | None:
+        """The task that has the single Barrack slot."""
+        marks = ",".join(f"'{s}'" for s in sorted(TERMINAL | WAITING_FOR_SLOT))
+        return self._find(f"status NOT IN ({marks}) ORDER BY created_at, task_id")
+
+    def next_queued(self) -> dict | None:
+        return self._find("status = 'queued' ORDER BY created_at, task_id")
+
+    def busy(self, project_id: str) -> bool:
+        marks = ",".join(f"'{s}'" for s in sorted(TERMINAL))
+        return self._find(f"project_id = ? AND status NOT IN ({marks})", project_id) is not None
+
+    @staticmethod
+    def public(doc: dict) -> dict:
+        shown = {k: v for k, v in doc.items() if not k.startswith("_")}
+        return shown | {"actions": allowed(doc)}
+
+    # The functions below run inside the caller's transaction.
+
+    def add(self, project_id: str, kind: str, text: str, now: str, task_id=None) -> dict:
+        task_id = task_id or str(uuid.uuid4())
+        self.db.execute(
+            "INSERT INTO tasks (task_id, project_id, type, text, status, created_at, updated_at)"
+            " VALUES (?, ?, ?, ?, 'queued', ?, ?)",
+            (task_id, project_id, kind, text, now, now),
+        )
+        self._write(doc := self.load(task_id) | {"waiting_on": self._slot()})
+        return doc
+
+    def _write(self, doc: dict):
+        data = {k: v for k, v in doc.items() if k not in COLUMNS}
+        self.db.execute(
+            "UPDATE tasks SET status = ?, updated_at = ?, version = ?, data = ? WHERE task_id = ?",
+            (doc["status"], doc["updated_at"], doc["version"], json.dumps(data), doc["task_id"]),
+        )
+
+    def _slot(self) -> dict | None:
+        doc = self.holder()
+        if not doc:
+            return None
+        name = self.db.execute(
+            "SELECT name FROM projects WHERE project_id = ?", (doc["project_id"],)
+        ).fetchone()[0]
+        return {"project_id": doc["project_id"], "name": name, "status": doc["status"]}
+
+    def write(self, doc: dict, now: str):
+        """Save a visible change, and tell queued tasks if the slot changed."""
+        doc["version"] += 1
+        doc["updated_at"] = now
+        self._write(doc)
+        slot = self._slot()
+        rows = self.db.execute("SELECT * FROM tasks WHERE status = 'queued'").fetchall()
+        for other in map(self._doc, rows):
+            if other["waiting_on"] != slot:
+                other["waiting_on"] = slot
+                if other["task_id"] != doc["task_id"]:
+                    other["version"] += 1
+                    other["updated_at"] = now
+                self._write(other)
+        if doc["status"] != "queued" and doc["waiting_on"]:
+            doc["waiting_on"] = None
+            self._write(doc)
+
+    def note(self, task_id: str, now: str, kind: str, **data):
+        self.db.execute(
+            "INSERT INTO task_log (task_id, at, kind, data) VALUES (?, ?, ?, ?)",
+            (task_id, now, kind, json.dumps(data)),
+        )
+
+    # Whole transactions
+
+    def save(self, doc: dict, now: str, visible: bool = True):
+        with self.db:
+            self.store._begin()
+            if visible:
+                self.write(doc, now)
+            else:
+                self._write(doc)
+
+    def log(self, task_id: str, now: str, kind: str, **data):
+        with self.db:
+            self.store._begin()
+            self.note(task_id, now, kind, **data)

@@ -1,6 +1,7 @@
 """Settings, read from the environment. No secrets belong here."""
 
 import os
+import platform
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -20,6 +21,10 @@ class Config:
     networks: Path | None = None  # one Git repo per project
     public: Path = REPO / "frontend/public"
     timeout: float = 300  # seconds per answer, including the one retry
+    task_timeout: float = 1200  # seconds per model call in the Barrack
+    test_timeout: float = 120  # seconds for all tests of a project
+    test_venv: Path | None = None  # what project tests can import
+    python: str = platform.python_version()
     retry_delay: float = 2
     quick: float = 15  # an error slower than this is not retried
     bwrap: str = BWRAP
@@ -36,6 +41,7 @@ class Config:
             raise ValueError("Set AI_HUB_HOST, or AI_HUB_ALLOW_LOCALHOST=1 for tests")
         self.data = self.data or self.home / ".local/share/ai-hub"
         self.networks = self.networks or self.home / "networks"
+        self.test_venv = self.test_venv or self.data / "test-venv"
         if not Path(self.bwrap).is_file():
             raise ValueError(f"{self.bwrap} is missing. Run: sudo apt install bubblewrap")
         bin_dir = self.home / ".local/bin"
@@ -51,6 +57,7 @@ class Config:
             allow_localhost=env("AI_HUB_ALLOW_LOCALHOST") == "1",
             data=Path(env("AI_HUB_DATA")) if env("AI_HUB_DATA") else None,
             networks=Path(env("AI_HUB_NETWORKS")) if env("AI_HUB_NETWORKS") else None,
+            test_venv=Path(env("AI_HUB_TEST_VENV")) if env("AI_HUB_TEST_VENV") else None,
             timeout=float(env("AI_HUB_TIMEOUT", "300")),
             models={m: v for m in MODELS if (v := env(f"AI_HUB_{m.upper()}_MODEL"))},
         )

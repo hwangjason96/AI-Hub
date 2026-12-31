@@ -185,8 +185,9 @@ class RunTest(HubCase):
 
         def capture(found):
             limits.append(found)
+            return False, None
 
-        with patch("ai_hub.runner.codex_reset", capture):
+        with patch("ai_hub.runner.codex_limit", capture):
             await self.ask("gpt:limit")
         models = json.loads((self.config.data / "codex-models.json").read_text())["models"]
         for look in (models[0]["look"], limits[0]["look"]):

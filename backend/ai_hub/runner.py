@@ -10,11 +10,11 @@ import tempfile
 import time
 import uuid
 from contextlib import contextmanager
-from datetime import UTC, datetime
 from pathlib import Path
 
 from .config import MODELS, Config
-from .providers import PROVIDERS, Codex, Outcome, message
+from .agents import SYSTEM
+from .providers import PROVIDERS, Codex, Outcome, Role, chat_role, message, utc
 from .sandbox import wrap
 from .store import Store
 
@@ -141,15 +141,18 @@ class Runner:
             cwd.mkdir()
             yield state, cwd
 
-    def command(self, cwd: Path, model: str, state: Path, args: list[str]) -> list[str]:
+    def command(
+        self, cwd: Path, model: str, state: Path, args: list[str], role: Role | None = None
+    ) -> list[str]:
         provider = PROVIDERS[model]
+        role = role or chat_role(model)
         return wrap(
             self.config.bwrap,
             home=self.config.home,
             state=state,
             cwd=cwd,
             binary=self.config.binaries[model],
-            mounts=provider.mounts(self.config.home, state, self.config.data),
+            mounts=provider.mounts(self.config.home, state, self.config.data, role),
             env=provider.env(self.config.home),
             args=args,
         )
@@ -162,9 +165,32 @@ class Runner:
             await self._refresh_catalogue()
         cwd = self.chats / chat_id / "cwd"
         cwd.mkdir(parents=True, exist_ok=True)
-        args = provider.args(session_id, self.config.models.get(model))
+        args = provider.args(session_id, self.config.models.get(model), chat_role(model))
         out, err = await self._exec(self.command(cwd, model, state, args), prompt)
         return provider.parse(out, err)
+
+    async def agent(self, model: str, step: str, prompt: str) -> Outcome:
+        """One Barrack call: no chat, no memory, no files, and no retry."""
+        provider = PROVIDERS[model]
+        if not all(login.exists() for login in provider.logins(self.config.home)):
+            return Outcome(code="sign_in_required")
+        role = Role(SYSTEM[step], search=step == "critique")
+        try:
+            async with asyncio.timeout(self.config.task_timeout):
+                if model == "gpt":
+                    await self._refresh_catalogue()
+                with self._scratch() as (state, cwd):
+                    args = provider.args(None, self.config.models.get(model), role)
+                    out, err = await self._exec(
+                        self.command(cwd, model, state, args, role), prompt
+                    )
+        except TimeoutError:
+            return Outcome(code="timeout", worked=True)
+        outcome = provider.parse(out, err)
+        outcome.worked, outcome.refused = provider.began(out)
+        if outcome.code == "limit_reached" and not outcome.reset_at:
+            outcome.reset_at = await self._reset_time(model)
+        return outcome
 
     async def _exec(self, command: list[str], text: str = "") -> tuple[str, str]:
         """Run to completion. However this ends, the whole process tree is gone after it."""
@@ -215,19 +241,23 @@ class Runner:
 
     async def _reset_time(self, model: str) -> str | None:
         """Ask the CLI when a limit resets. Free of model calls, and best effort."""
+        return (await self.usage(model))[1]
+
+    async def usage(self, model: str) -> tuple[bool, str | None]:
+        """Whether a limit is known to be used up, and when it resets. Makes no model call."""
         try:
             with self._scratch() as (state, cwd):
                 async with asyncio.timeout(20):
                     if model == "gemini":
                         command = self.command(cwd, model, state, ["usage", "--json"])
                         out, _ = await self._exec(command)
-                        return agy_reset(json.loads(out))
+                        return agy_limit(json.loads(out))
                     if model == "gpt":
                         command = self.command(cwd, model, state, ["app-server"])
-                        return codex_reset(await self._codex_limits(command))
+                        return codex_limit(await self._codex_limits(command))
         except Exception as error:
             log.warning("%s: no reset time (%s)", model, type(error).__name__)
-        return None
+        return False, None
 
     async def _codex_limits(self, command: list[str]) -> dict:
         process = await asyncio.create_subprocess_exec(
@@ -258,19 +288,18 @@ class Runner:
             await process.wait()
 
 
-def codex_reset(limits: dict) -> str | None:
+def codex_limit(limits: dict) -> tuple[bool, str | None]:
     windows = [limits.get("primary") or {}, limits.get("secondary") or {}]
-    times = [w["resetsAt"] for w in windows if w.get("usedPercent", 0) >= 100 and w.get("resetsAt")]
-    return datetime.fromtimestamp(max(times), UTC).strftime("%Y-%m-%dT%H:%M:%SZ") if times else None
+    full = [w for w in windows if w.get("usedPercent", 0) >= 100]
+    times = [w["resetsAt"] for w in full if w.get("resetsAt")]
+    return bool(full), utc(max(times)) if times else None
 
 
-def agy_reset(usage: dict) -> str | None:
-    times = [
-        bucket["reset_time"]
+def agy_limit(usage: dict) -> tuple[bool, str | None]:
+    full = [
+        bucket
         for group in usage["command"]["data"]["groups"]
         for bucket in group["buckets"]
-        if bucket["id"].startswith("gemini")
-        and bucket.get("remaining_fraction", 1) <= 0
-        and bucket.get("reset_time")
+        if bucket["id"].startswith("gemini") and bucket.get("remaining_fraction", 1) <= 0
     ]
-    return max(times, default=None)
+    return bool(full), max((b["reset_time"] for b in full if b.get("reset_time")), default=None)

@@ -23,6 +23,20 @@ SEARCH = (
 
 
 @dataclass
+class Role:
+    """What a call is for. Only Gemini can be given a tool, and only web search."""
+
+    instructions: str
+    search: bool = False
+
+
+def chat_role(model: str) -> Role:
+    search = model == "gemini"
+    tools = SEARCH if search else NO_TOOLS
+    return Role(INSTRUCTIONS.format(name=NAMES[model], tools=tools), search)
+
+
+@dataclass
 class Outcome:
     text: str = ""
     session_id: str = ""
@@ -30,6 +44,8 @@ class Outcome:
     temporary: bool = False
     reset_at: str | None = None
     tools: tuple[str, ...] = ()
+    worked: bool = False  # the model had begun, so the call counts even if it failed
+    refused: bool = False
 
 
 def utc(epoch: float) -> str:
@@ -120,16 +136,16 @@ class Claude:
     def logins(self, home: Path) -> list[Path]:
         return [home / ".claude/.credentials.json"]
 
-    def mounts(self, home: Path, state: Path, data: Path) -> list[str]:
+    def mounts(self, home: Path, state: Path, data: Path, role: Role) -> list[str]:
         adopt_sessions(state, ".claude/projects")
         inside = login_folder(home, "claude")
         return login_mounts(home / ".claude", {".credentials.json"}, inside)
 
-    def args(self, session_id: str | None, chosen: str | None) -> list[str]:
-        system = INSTRUCTIONS.format(name="Claude", tools=NO_TOOLS)
+    def args(self, session_id: str | None, chosen: str | None, role: Role) -> list[str]:
         args = [
             "-p", "--safe-mode", "--tools", "", "--strict-mcp-config",
-            "--disable-slash-commands", "--no-chrome", "--system-prompt", system,
+            "--disable-slash-commands", "--no-chrome", "--system-prompt",
+            role.instructions,
             "--output-format", "stream-json", "--verbose",
             # Even with no tools, "@/path" in a prompt attaches that file unless denied.
             "--settings", '{"permissions": {"deny": ["Read"]}}',
@@ -165,6 +181,17 @@ class Claude:
         return outcome
 
 
+    def began(self, stdout: str) -> tuple[bool, bool]:
+        """Whether the model did any work, and whether it refused."""
+        # The CLI writes its own errors as messages from a "<synthetic>" model.
+        said = [
+            m for e in json_lines(stdout)
+            if e.get("type") == "assistant" and (m := e.get("message") or {}).get("model")
+            != "<synthetic>"
+        ]  # fmt: skip
+        return bool(said), any(m.get("stop_reason") == "refusal" for m in said)
+
+
 class Codex:
     model = "gpt"
     # With the trimmed catalogue below these leave the model with no tools at all.
@@ -191,7 +218,7 @@ class Codex:
     def logins(self, home: Path) -> list[Path]:
         return [home / ".codex/auth.json"]
 
-    def mounts(self, home: Path, state: Path, data: Path) -> list[str]:
+    def mounts(self, home: Path, state: Path, data: Path, role: Role) -> list[str]:
         adopt_sessions(state, ".codex/sessions")
         (state / ".sqlite").mkdir(exist_ok=True)
         # codex follows these links when it locks and replaces its login, so a refresh
@@ -202,7 +229,7 @@ class Codex:
             link.unlink(missing_ok=True)
             link.symlink_to(inside / name)
         instructions = state / ".instructions.md"
-        instructions.write_text(INSTRUCTIONS.format(name="GPT", tools=NO_TOOLS))
+        instructions.write_text(role.instructions)
         return [
             *login_mounts(home / ".codex", {"auth.json"}, inside),
             # Missing only while the list itself is being fetched.
@@ -210,7 +237,7 @@ class Codex:
             "--ro-bind", str(instructions), "/opt/instructions.md",
         ]  # fmt: skip
 
-    def args(self, session_id: str | None, chosen: str | None) -> list[str]:
+    def args(self, session_id: str | None, chosen: str | None, role: Role) -> list[str]:
         args = ["exec"] + (["resume"] if session_id else [])
         args += ["--json", "--skip-git-repo-check", "--ignore-user-config", "--ignore-rules",
                  "--web-search", "disabled"]  # fmt: skip
@@ -242,6 +269,9 @@ class Codex:
             return finish(text, session_id, tools)
         return classify(" ".join(errors) or stderr)
 
+    def began(self, stdout: str) -> tuple[bool, bool]:
+        return any(e.get("type") == "item.completed" for e in json_lines(stdout)), False
+
     @staticmethod
     def trim_catalogue(raw: str) -> str:
         """The CLI's own model list, minus every tool a model would be offered."""
@@ -270,15 +300,15 @@ class Agy:
     def logins(self, home: Path) -> list[Path]:
         return [home / ".gemini/antigravity-cli" / name for name in self.login]
 
-    def mounts(self, home: Path, state: Path, data: Path) -> list[str]:
+    def mounts(self, home: Path, state: Path, data: Path, role: Role) -> list[str]:
         agents = state / ".gemini/config/agents"
         agents.mkdir(parents=True, exist_ok=True)
         # A custom agent gets only the tools it lists. Without this, agy runs shell
         # commands in print mode without asking.
         (agents / "hub-chat.md").write_text(
             "---\nname: hub-chat\ndescription: Answers questions, with web search.\n"
-            "mainAgent: true\nsubagent: false\ntools: [search_web]\n---\n"
-            + INSTRUCTIONS.format(name="Gemini", tools=SEARCH)
+            f"mainAgent: true\nsubagent: false\ntools: [{'search_web' if role.search else ''}]\n---\n"
+            + role.instructions
         )
         (state / ".gemini/config/config.json").write_text(
             '{"plugins": {"swarm": {"enabled": false}}}'
@@ -287,7 +317,7 @@ class Agy:
         # Google logins are not replaced on refresh, so read-only is safe here.
         return [x for f in self.logins(home) for x in ("--ro-bind", str(f), str(f))]
 
-    def args(self, session_id: str | None, chosen: str | None) -> list[str]:
+    def args(self, session_id: str | None, chosen: str | None, role: Role) -> list[str]:
         args = ["--output-format", "stream-json", "--agent", "hub-chat",
                 "--disable-slash-commands", "--no-server"]  # fmt: skip
         if chosen:
@@ -307,6 +337,9 @@ class Agy:
         if result and result.get("status") == "SUCCESS":
             return finish(result.get("response"), result.get("conversation_id", ""), tools)
         return classify(str((result or {}).get("error") or "") or stderr or stdout)
+
+    def began(self, stdout: str) -> tuple[bool, bool]:
+        return any(e.get("step_update") for e in json_lines(stdout)), False
 
 
 PROVIDERS = {p.model: p for p in (Claude(), Codex(), Agy())}

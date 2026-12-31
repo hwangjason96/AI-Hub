@@ -49,9 +49,10 @@ def pick_color(used: set[str]) -> str:
 
 
 class Projects:
-    def __init__(self, store: Store, repos: Repos):
+    def __init__(self, store: Store, repos: Repos, ready=lambda: None):
         self.store = store
         self.repos = repos
+        self.ready = ready  # called when a build has been queued
         self.lock = asyncio.Lock()
         self.tasks: set[asyncio.Task] = set()
 
@@ -117,6 +118,7 @@ class Projects:
     def _record(self, project_id: str, placed: bool):
         if placed:
             self.store.finish_project(project_id)
+            self.ready()
         else:
             self.store.forget_project(project_id)
 

@@ -8,10 +8,12 @@ import re
 from aiohttp import web
 
 from .config import Config
+from .gitwork import Git
 from .projects import Projects
 from .repos import Repos
 from .runner import Runner
 from .store import Rejected, Store
+from .workflow import ACTIONS, Workflow
 
 log = logging.getLogger("ai_hub")
 
@@ -44,6 +46,12 @@ ERRORS = {
     "project_not_found": (404, "This project does not exist."),
     "name_taken": (409, "This name is already in use. Choose another."),
     "repo_creation_failed": (500, "The project's repo could not be created. Try again."),
+    "task_id_conflict": (409, "This task ID was already used for a different request."),
+    "action_id_conflict": (409, "This action ID was already used for a different decision."),
+    "task_not_found": (404, "This task does not exist."),
+    "project_busy": (409, "Finish or cancel this project's current task first."),
+    "stale_task": (409, "The task has changed. Look at it again before deciding."),
+    "action_not_allowed": (409, "That is not possible at this point."),
     "internal_error": (500, "The hub had a problem. Try again."),
 }
 
@@ -131,6 +139,25 @@ async def read_turn(request: web.Request) -> dict:
     return body
 
 
+async def read_modify(request: web.Request) -> dict:
+    body = await read_json(request, {"task_id", "prompt"}, "prompt_too_long")
+    if not is_id(body["task_id"]) or not is_text(body["prompt"]) or not body["prompt"].strip():
+        raise Rejected("invalid_request")
+    return body
+
+
+async def read_action(request: web.Request) -> dict:
+    body = await read_json(request, {"action_id", "version", "action"}, "invalid_request")
+    if (
+        not is_id(body["action_id"])
+        or type(body["version"]) is not int
+        or not 0 < body["version"] < 2**53
+        or body["action"] not in ACTIONS
+    ):
+        raise Rejected("invalid_request")
+    return body
+
+
 def read_margin(value) -> float:
     if type(value) not in (int, float):
         raise Rejected("invalid_request")
@@ -178,7 +205,9 @@ class Hub:
         self.store = Store(config.data / "hub.db")
         self.runner = Runner(config, self.store)
         self.runner.recover()
-        self.projects = Projects(self.store, Repos(config.networks, config.git))
+        repos = Repos(config.networks, config.git)
+        self.workflow = Workflow(config, self.store, self.runner, Git(repos, config.data))
+        self.projects = Projects(self.store, repos, self.workflow.wake)
         self.projects.recover()
 
     async def handle(self, request: web.Request) -> web.StreamResponse:
@@ -220,6 +249,28 @@ class Hub:
             if not is_id(match[1]):
                 raise Rejected("invalid_request")
             return reply(self.store.active_project(match[1]))
+        if (match := re.fullmatch(r"/api/projects/([^/]+)/tasks", path)) and (
+            request.method == "POST"
+        ):
+            body = await read_modify(request)
+            if not is_id(match[1]):
+                raise Rejected("invalid_request")
+            if len(body["prompt"]) > MAX_PROMPT:
+                raise Rejected("prompt_too_long")
+            receipt, new = self.workflow.modify(match[1], body["task_id"], body["prompt"])
+            return reply(receipt, 202 if new else 200)
+        if (match := re.fullmatch(r"/api/tasks/([^/]+)", path)) and reading:
+            if not is_id(match[1]):
+                raise Rejected("invalid_request")
+            return reply(self.workflow.read(match[1]))
+        if (match := re.fullmatch(r"/api/tasks/([^/]+)/actions", path)) and (
+            request.method == "POST"
+        ):
+            body = await read_action(request)
+            if not is_id(match[1]):
+                raise Rejected("invalid_request")
+            receipt, new = self.workflow.act(match[1], **body)
+            return reply(receipt, 202 if new else 200)
         if match := re.fullmatch(r"/api/projects/([^/]+)/archive", path):
             if request.method == "POST":
                 await read_json(request, set(), "invalid_request")
@@ -247,7 +298,11 @@ class Hub:
             },
         )
 
+    async def start(self, _app=None):
+        self.workflow.start()
+
     async def close(self, _app=None):
+        await self.workflow.stop()
         await self.projects.stop()
         await self.runner.stop()
         self.store.close()
@@ -261,5 +316,6 @@ def make_app(config: Config) -> web.Application:
     app = web.Application()
     app[HUB] = hub
     app.router.add_route("*", "/{path:.*}", hub.handle)
+    app.on_startup.append(hub.start)
     app.on_cleanup.append(hub.close)
     return app

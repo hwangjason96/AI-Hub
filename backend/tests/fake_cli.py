@@ -122,6 +122,25 @@ if "limit" in todo:
 
 seen = [json.loads(line) for line in log.read_text().splitlines()]
 text = json.dumps({"who": who, "seen": seen})
+if step := re.match(r"Step: (\w+)", prompt):  # a Barrack call, answered with a small change
+    number = len(re.findall(r"def test_", prompt.split('<data name="source">')[1])) + 1
+    text = {
+        "plan": json.dumps({"summary": f"Change {number}", "api": None, "compute": "Add a value.",
+                            "visual": "Show it.", "risks": ["None known."]}),
+        "critique": "Fine. See https://example.com/a",
+        "compute": json.dumps({"files": [
+            {"path": "model.py", "text": f"VALUE = {number}\n"},
+            {"path": f"tests/test_{number}.py", "text": "import unittest\nimport model\n\n\n"
+             "class T(unittest.TestCase):\n    def test_value(self):\n"
+             f"        self.assertGreaterEqual(model.VALUE, {number})\n"}]}),
+        "visual": "```json\n" + json.dumps({"files": [
+            {"path": "frontend/index.html", "text": f"<h1>{number}</h1>\n"}]}) + "\n```",
+        "audit": json.dumps({"verdict": "pass", "findings": [
+            {"severity": "minor", "layer": "visual", "path": "frontend/index.html",
+             "message": "Plain page.", "fix": None}]}),
+    }[step[1]]
+    if (home / "probe-barrack").exists() or "PROBE-BARRACK" in prompt:
+        print(json.dumps(look()), file=sys.stderr)
 if "blank" in todo:
     text = " \n"
 if "probe" in todo:

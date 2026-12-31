@@ -1,6 +1,6 @@
 # AI-Hub back end
 
-Python service for LLM Chat and Barrack projects. The contract is [`frontend/API.md`](../frontend/API.md).
+Python service for LLM Chat and the Training Barrack. The contract is [`frontend/API.md`](../frontend/API.md).
 
 ## Run
 
@@ -21,6 +21,7 @@ The service starts at boot if lingering is on (`loginctl enable-linger`). Settin
 | `AI_HUB_TIMEOUT` | Seconds per answer, 300 by default, retry included. |
 | `AI_HUB_CLAUDE_MODEL`, `AI_HUB_GPT_MODEL`, `AI_HUB_GEMINI_MODEL` | Optional. Otherwise each CLI's default. |
 | `AI_HUB_ALLOW_LOCALHOST=1` | Also accept `http://localhost:PORT`. For tests only. |
+| `AI_HUB_TEST_VENV` | Python environment for project tests, `test-venv` in the data folder by default. |
 | `AI_HUB_DATA` | Data folder. For tests only. |
 | `AI_HUB_NETWORKS` | Folder for the project repos, `~/networks` by default. For tests only. |
 
@@ -29,6 +30,9 @@ The service starts at boot if lingering is on (`loginctl enable-linger`). Settin
 ```sh
 cd backend && .venv/bin/python -m unittest
 ```
+
+The test modules are independent, so they can also run side by side, for example
+`.venv/bin/python -m unittest tests.test_workflow.RestartTest`.
 
 The tests use a fake CLI inside the real sandbox, so they cost no tokens. Projects are created in a temporary home, never in `~/networks`.
 
@@ -41,6 +45,11 @@ The tests use a fake CLI inside the real sandbox, so they cost no tokens. Projec
 | `runner.py` | Runs the three calls, retry, timeout, saved sessions, restart recovery |
 | `projects.py` | Creates a project, finishes or undoes an interrupted one, picks colors |
 | `repos.py` | Git repos and every file operation under `~/networks` |
+| `tasks.py` | Barrack tasks in SQLite, and which decisions each state allows |
+| `workflow.py` | The Barrack worker: one step per turn, pauses, decisions, recovery |
+| `agents.py` | Instructions for each Barrack step, and strict checks of every reply |
+| `gitwork.py` | Every Git operation on a project during a task |
+| `testbox.py`, `run_tests.py` | Runs a project's tests in a sandbox |
 | `providers.py` | Each CLI's flags, output format and error wording |
 | `sandbox.py` | The bubblewrap command line |
 
@@ -72,3 +81,17 @@ a retry or a restart the hub looks at the disk. A finished repo carrying the rig
 `.git/ai-hub-project-id` is registered, anything else in that staging folder is deleted. If it
 can't tell, for example because a folder became a symlink, it changes nothing, logs an error and
 keeps the name reserved until the next retry or restart.
+
+**Tasks.** One worker takes the oldest queued task and holds the slot until it ends. Models get one
+complete instruction with the source in it and no files or tools, except web search for Gemini's
+critique. Writers reply with whole files as JSON. The hub checks every path against the layer rule
+and builds the commit itself, so nothing is written to a checkout before a merge.
+
+**Git moves** are saved as a journal in SQLite first, then made with the expected old value. After a
+restart the hub looks where each ref is and finishes. If anything in the repo was changed by hand
+during a task, the task stops and your files stay as they are. A failed task keeps its
+`task/<id>` branch. Remove one with `git branch -D`.
+
+**Project tests** run in bubblewrap without network, logins, GPU or your files. systemd limits them
+to 64 processes. This Pi's kernel has memory control switched off, so the hub adds up memory every
+second and stops a job above 2 GiB. A short spike can pass that.

@@ -20,6 +20,7 @@ def new_id() -> str:
 
 class HubCase(unittest.IsolatedAsyncioTestCase):
     timeout = 20.0
+    works = False  # whether the Barrack worker runs
 
     async def asyncSetUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -49,6 +50,7 @@ class HubCase(unittest.IsolatedAsyncioTestCase):
         self.config = Config(
             host=HOST, home=self.home, public=self.public,
             timeout=self.timeout, retry_delay=0.05,
+            test_venv=Path.home() / ".local/share/ai-hub/test-venv",
             binaries=dict.fromkeys(("claude", "gpt", "gemini"), FAKE),
         )  # fmt: skip
         await self.boot()
@@ -57,6 +59,7 @@ class HubCase(unittest.IsolatedAsyncioTestCase):
     async def boot(self):
         self.app = make_app(self.config)
         self.hub = self.app[HUB]
+        self.hub.workflow.enabled = self.works
         self.client = TestClient(TestServer(self.app))
         await self.client.start_server()
 

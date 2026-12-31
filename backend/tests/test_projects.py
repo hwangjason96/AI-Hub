@@ -133,8 +133,11 @@ class ContractTest(ProjectCase):
         self.assertEqual(project, summary | {
             "goal": "Read\n digits",
             "score": {"metric": "loss", "direction": "lower", "margin": 0.01},
-            "current_task": {"type": "build", "text": "Read\n digits", "status": "not_started"},
+            "current_task": project["current_task"],
         })  # fmt: skip
+        task = project["current_task"]
+        self.assertEqual((task["type"], task["text"], task["status"], task["version"]),
+                         ("build", "Read\n digits", "queued", 1))  # fmt: skip
         await self.restart()
         self.assertEqual(await self.listed(), [summary])
         self.assertEqual(await self.get(f"/api/projects/{body['project_id']}"), (200, project))
@@ -280,6 +283,9 @@ class ContractTest(ProjectCase):
         body = request()
         _, project = await self.create(body)
         (self.networks / "Digits/model.py").write_text("keep")
+        self.assertError(await self.archive(project["project_id"]), 409, "project_busy")
+        await self.call("POST", f"/api/tasks/{project['current_task']['task_id']}/actions",
+                        json={"action_id": new_id(), "version": 1, "action": "cancel"})  # fmt: skip
         for _ in range(2):
             self.assertEqual(await self.archive(project["project_id"]), (200, {"archived": True}))
         for _ in range(2):

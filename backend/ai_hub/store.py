@@ -1,11 +1,13 @@
 """SQLite storage. Every method is one transaction, called from the event loop."""
 
+import json
 import sqlite3
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 
 from .config import MODELS
+from .tasks import Tasks
 
 MAX_TURNS = 100
 
@@ -76,6 +78,9 @@ class Store:
         self.db.execute("PRAGMA synchronous=FULL")
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript(SCHEMA)
+        if "created" not in {r[1] for r in self.db.execute("PRAGMA table_info(projects)")}:
+            self.db.execute("ALTER TABLE projects ADD COLUMN created TEXT")
+        self.tasks = Tasks(self)
 
     def close(self):
         self.db.close()
@@ -264,7 +269,7 @@ class Store:
         )  # fmt: skip
 
     def finish_project(self, project_id: str):
-        """Mark a pending project ready and give it its build task."""
+        """Mark a pending project ready and queue its build."""
         with self.db:
             self._begin()
             changed = self.db.execute(
@@ -272,10 +277,11 @@ class Store:
                 (project_id,),
             ).rowcount
             if changed:
+                goal = self._project(project_id)["goal"]
+                self.tasks.add(project_id, "build", goal, now())
                 self.db.execute(
-                    "INSERT INTO tasks SELECT ?, project_id, 'build', goal, 'not_started', ?"
-                    " FROM projects WHERE project_id = ?",
-                    (str(uuid.uuid4()), now(), project_id),
+                    "UPDATE projects SET created = ? WHERE project_id = ?",
+                    (json.dumps(self._full(project_id)), project_id),
                 )
 
     def forget_project(self, project_id: str):
@@ -284,20 +290,30 @@ class Store:
         )
 
     def created_project(self, project_id: str) -> dict | None:
-        """A ready project, archived or not."""
+        """The reply to a create request, the same on every replay, archived or not."""
         row = self._project(project_id, "status = 'ready'")
         if not row:
             return None
-        task = self.db.execute(
-            "SELECT type, text, status FROM tasks WHERE project_id = ? ORDER BY rowid DESC LIMIT 1",
-            (project_id,),
-        ).fetchone()
+        return json.loads(row["created"]) if row["created"] else self._full(project_id)
+
+    def _full(self, project_id: str) -> dict:
+        row = self._project(project_id)
         return {
             **self._summary(row),
             "goal": row["goal"],
             "score": {k: row[k] for k in ("metric", "direction", "margin")},
-            "current_task": dict(task),
+            "current_task": self.tasks.public(self.tasks.latest(project_id)),
         }
+
+    def project_row(self, project_id: str) -> dict:
+        return dict(self._project(project_id))
+
+    def is_active(self, project_id: str) -> bool:
+        return self._project(project_id, "status = 'ready' AND NOT archived") is not None
+
+    def require_active(self, project_id: str):
+        if not self.is_active(project_id):
+            raise Rejected("project_not_found")
 
     @staticmethod
     def _summary(row) -> dict:
@@ -315,11 +331,12 @@ class Store:
         return [self._summary(r) for r in rows]
 
     def active_project(self, project_id: str) -> dict:
-        if not self._project(project_id, "status = 'ready' AND NOT archived"):
-            raise Rejected("project_not_found")
-        return self.created_project(project_id)
+        self.require_active(project_id)
+        return self._full(project_id)
 
     def archive_project(self, project_id: str):
+        if self.is_active(project_id) and self.tasks.busy(project_id):
+            raise Rejected("project_busy")
         changed = self.db.execute(
             "UPDATE projects SET archived = 1 WHERE project_id = ? AND status = 'ready'",
             (project_id,),
