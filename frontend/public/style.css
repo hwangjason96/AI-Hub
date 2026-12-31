@@ -118,14 +118,15 @@ form p { text-align: center; font-size: 12px; color: var(--muted); margin: 9px 0
   display: block; width: 100%; font: inherit; font-size: 16px; font-weight: 400;
   color: inherit; background: white; padding: 9px; border: 1px solid #cbd5ce; border-radius: 9px; resize: vertical;
 }
-#submitProject { background: var(--green); color: white; padding: 0 16px; margin-top: 10px }
+.createActions { display: flex; gap: 10px; margin-top: 10px }
+#submitProject { background: var(--green); color: white; padding: 0 16px }
 #createStatus, #projectStatus, #archive { color: #993e21 }
 #project h2 { margin: 14px 0 4px }
 #project p { white-space: pre-wrap; margin: 0 }
 #tasks { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 14px; margin-top: 24px }
 #tasks section { min-height: 140px }
 #tasks section:last-child { grid-column: 1 / -1 }
-#tasks h3 { margin: 0 0 12px; font-size: 17px }
+#tasks h2 { color: inherit; text-transform: none; letter-spacing: normal; font-weight: bold; margin: 0 0 12px; font-size: 17px }
 @media (max-width: 740px) {
   #tasks { grid-template-columns: minmax(0,1fr) }
 }

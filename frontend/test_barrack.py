@@ -129,6 +129,45 @@ class BarrackTests(unittest.TestCase):
         self.find("#training").click()
         expect(self.find("#circles button")).to_have_accessible_name("apple")
 
+    def test_task_uses_project_payload(self):
+        self.projects[0]["current_task"].update(type="modify", status="in_progress")
+        self.find("#circles button").first.click()
+        expect(self.find("#currentTask")).to_have_text("Modify · In progress")
+
+    def test_refresh_clears_missing_selection(self):
+        self.find("#circles button").first.click()
+        expect(self.find("#project")).to_be_visible()
+        self.find("#llm").click()
+        self.projects.pop(0)
+        self.find("#training").click()
+        expect(self.find("#circles button")).to_have_count(1)
+        expect(self.find("#welcome")).to_be_visible()
+        expect(self.find("#project")).to_be_hidden()
+
+    def test_old_list_cannot_clear_newly_created_project(self):
+        self.fill()
+        # Pause the next list after parsing its pre-create snapshot.
+        self.page.evaluate("""() => {
+            const parse = Response.prototype.json
+            Response.prototype.json = async function () {
+                const data = await parse.call(this)
+                if (data.projects) {
+                    Response.prototype.json = parse
+                    await new Promise(resolve => window.releaseList = resolve)
+                }
+                return data
+            }
+        }""")
+        self.find("#llm").click()
+        self.find("#training").click()
+        self.page.wait_for_function("() => !!window.releaseList")
+        self.find("#submitProject").click()
+        current = self.find("#circles [aria-current=true]")
+        expect(current).to_have_accessible_name("Cedar_2-x")
+        self.page.evaluate("() => { releaseList(); return new Promise(requestAnimationFrame) }")
+        expect(self.find("#project")).to_be_visible()
+        expect(current).to_have_accessible_name("Cedar_2-x")
+
     def test_validation_and_unicode_boundaries(self):
         self.fill()
         for key, value in [("name", "1abc"), ("name", "a.b"), ("name", "x"*65),
@@ -179,6 +218,33 @@ class BarrackTests(unittest.TestCase):
         expect(self.find("#goal")).to_have_text("<b>Forecast</b>")
         expect(self.find("#score")).to_have_text("loss · lower is better · Margin 0.25")
 
+    def test_edit_after_lost_response(self):
+        self.fill()
+        edit = self.find("#editProject")
+        expect(edit).to_be_hidden()
+        self.failure = "lost"
+        self.find("#submitProject").click()
+        expect(edit).to_be_visible()
+        expect(self.field("name")).to_be_disabled()
+        original = json.loads(self.posts[0])
+        saved = project(original["name"])
+        saved.update(original)
+        self.projects.append(saved)
+        edit.click()
+        expect(self.find("#circles button")).to_have_count(3)
+        expect(self.find("#create")).to_be_visible()
+        expect(self.find("#createStatus")).to_contain_text("may already exist")
+        expect(edit).to_be_hidden()
+        expect(self.find("#submitProject")).to_have_text("Create project")
+        expect(self.field("name")).to_be_enabled()
+        expect(self.field("name")).to_have_value(" Cedar_2-x ")
+        self.failure = 409
+        self.find("#submitProject").click()
+        expect(self.find("#createStatus")).to_contain_text("Choose another name")
+        retry = json.loads(self.posts[1])
+        self.assertNotEqual(retry.pop("project_id"), original.pop("project_id"))
+        self.assertEqual(retry, original)
+
     def test_timeout_resends_original_bytes(self):
         self.fill()
         self.page.evaluate("""() => {
@@ -190,6 +256,7 @@ class BarrackTests(unittest.TestCase):
         self.page.route("**/api/projects", lambda route: held.append(route), times=1)
         with self.page.expect_request("**/api/projects") as first:
             self.find("#submitProject").click()
+        expect(self.find("#editProject")).to_be_hidden()
         self.page.evaluate("delivery.abort(); window.delivery = new AbortController()")
         expect(self.find("#submitProject")).to_have_text("Retry")
         self.find("#submitProject").click()
@@ -231,6 +298,17 @@ class BarrackTests(unittest.TestCase):
         expect(self.find("#projectName")).to_have_text("apple")
         expect(self.find("#circles [aria-current=true]")).to_have_accessible_name("apple")
 
+    def test_forbidden_detail_clears_both_statuses(self):
+        self.find("#llm").click()
+        self.page.route("**/api/projects", lambda route: route.abort(), times=1)
+        self.find("#training").click()
+        expect(self.find("#projectListStatus")).not_to_be_empty()
+        self.page.route("**/api/projects/*", lambda route: route.fulfill(status=403))
+        self.find("#circles button").first.click()
+        expect(self.find("#access")).to_be_visible()
+        expect(self.find("#projectStatus")).to_be_empty()
+        expect(self.find("#projectListStatus")).to_be_empty()
+
     def test_access(self):
         self.find("#llm").click()
         self.find("#chat textarea").fill("Keep this")
@@ -239,6 +317,7 @@ class BarrackTests(unittest.TestCase):
         self.failure = 403
         self.find("#submitProject").click()
         expect(self.find("#access")).to_be_visible()
+        expect(self.find("#editProject")).to_be_hidden()
         reads = self.reads
         expect(self.field("name")).to_have_value(" Cedar_2-x ")
         expect(self.find("#submitProject")).to_be_disabled()

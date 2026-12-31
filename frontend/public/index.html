@@ -74,7 +74,10 @@
         <label>Margin<input name="margin" type="number" min="0" step="any" value="0"></label>
       </fieldset>
       <div id="createStatus" role="status"></div>
-      <button id="submitProject">Create project</button>
+      <div class="createActions">
+        <button id="submitProject">Create project</button>
+        <button id="editProject" type="button" hidden>Edit</button>
+      </div>
     </form>
     <section id="project" hidden>
       <header><h1 id="projectName"></h1><button id="archive">Archive</button></header>
@@ -83,9 +86,9 @@
       <h2>Score</h2>
       <p id="score"></p>
       <div id="tasks">
-        <section><h3>Current task</h3><p>Build · Not started</p></section>
-        <section><h3>Training results</h3></section>
-        <section><h3>Past runs</h3></section>
+        <section><h2>Current task</h2><p id="currentTask"></p></section>
+        <section><h2>Training results</h2></section>
+        <section><h2>Past runs</h2></section>
       </div>
     </section>
   </main>

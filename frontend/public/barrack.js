@@ -1,6 +1,7 @@
 const $ = selector => document.querySelector(selector)
 const form = $('#create')
 const submit = $('#submitProject')
+const edit = $('#editProject')
 const archive = $('#archive')
 
 function draft() {
@@ -30,6 +31,7 @@ export function initBarrack(api) {
   const archiving = new Set()
 
   function controls() {
+    edit.hidden = !request || creating || blocked
     submit.disabled = blocked || creating
     submit.textContent = creating ? 'Creating…' : request ? 'Retry' : 'Create project'
     form.querySelector('fieldset').disabled = !blocked && !!request
@@ -41,6 +43,8 @@ export function initBarrack(api) {
 
   function block() {
     blocked = true
+    $('#projectStatus').textContent = ''
+    $('#projectListStatus').textContent = ''
     $('#createStatus').textContent = ''
     controls()
   }
@@ -57,7 +61,9 @@ export function initBarrack(api) {
   }
 
   function show(project) {
-    const { name, goal, score } = project
+    const { name, goal, score, current_task } = project
+    const label = value => value[0].toUpperCase() + value.slice(1).replaceAll('_', ' ')
+    $('#currentTask').textContent = label(current_task.type) + ' · ' + label(current_task.status)
     $('#projectName').textContent = name
     $('#goal').textContent = goal
     $('#score').textContent = score.metric + ' · ' + score.direction + ' is better · Margin ' + score.margin
@@ -97,7 +103,9 @@ export function initBarrack(api) {
         button.onclick = () => open(project_id)
         return button
       }))
-      controls()
+      if (selected && selected !== 'new' && !projects.some(p => p.project_id === selected))
+        select(null)
+      else controls()
     } catch (error) {
       if (!blocked && version === listing)
         $('#projectListStatus').textContent = error.code ? error.message : 'Could not load projects. Reopen Training Barrack to retry.'
@@ -106,6 +114,14 @@ export function initBarrack(api) {
 
   $('#plus').dataset.id = 'new'
   $('#plus').onclick = () => select('new')
+  edit.onclick = () => {
+    if (!request || creating || blocked) return
+    request = null
+    controls()
+    $('#createStatus').textContent = 'The project may already exist. Check the project circles before submitting again.'
+    refresh()
+  }
+
   form.onsubmit = async event => {
     event.preventDefault()
     if (creating || blocked) return
