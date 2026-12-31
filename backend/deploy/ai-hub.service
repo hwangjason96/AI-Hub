@@ -1,0 +1,14 @@
+[Unit]
+Description=AI-Hub
+
+[Service]
+WorkingDirectory=%h/AI-Hub/backend
+EnvironmentFile=%h/.local/share/ai-hub/config.env
+ExecStart=%h/AI-Hub/backend/.venv/bin/python -m ai_hub
+Restart=always
+RestartSec=3
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target
