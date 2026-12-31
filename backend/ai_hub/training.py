@@ -101,7 +101,7 @@ def _check(value, depth: int):
 
 def hash_file(path: Path) -> dict:
     hashed, size = hashlib.sha256(), 0
-    file = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    file = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     with open(file, "rb") as content:
         while chunk := content.read(1 << 20):
             hashed.update(chunk)
@@ -276,7 +276,7 @@ class Training:
             try:
                 if not tidy:  # nothing runs before old jobs are seen to be gone
                     await asyncio.to_thread(self.box.sweep)
-                    await asyncio.to_thread(self._tidy, self.runs.data_ids())
+                    await asyncio.to_thread(self._tidy, self.runs.data_ids(), self.runs.publishing())
                     tidy = True
                 if found := self.runs.next_job():
                     await self._run(found)
@@ -290,7 +290,10 @@ class Training:
             except TimeoutError:
                 pass
 
-    def _tidy(self, data_ids: set[str]):
+    def _tidy(self, data_ids: set[str], publishing: set[str]):
+        for path in self.weights.glob(".staging-*"):
+            if path.name.removeprefix(".staging-") not in publishing:
+                path.unlink()
         for path in self.config.data.glob("training-*"):
             shutil.rmtree(path)
         self.datasets.tidy(data_ids)
@@ -328,7 +331,9 @@ class Training:
                       type(problem.__cause__ or problem).__name__)  # fmt: skip
             doc = self.runs.load(run_id)
             part = job(doc, target)
-            if part["status"] not in TERMINAL | {"stopping"}:
+            if part["status"] == "stopping":
+                raise  # the worker waits a moment before it tries again
+            if part["status"] not in TERMINAL:
                 error = {"code": failed.code, "message": failed.message}
                 part.update(status="failed", finished_at=now(), error=error)
                 self.runs.save(doc, now())
@@ -406,9 +411,22 @@ class Training:
 
     async def _do_training(self, run_id: str):
         doc = self._fresh(run_id)
-        if doc.get("_publish") and await self._thread(self._publish, run_id, doc["_publish"]):
-            self._trained(run_id)  # the hub stopped between the training and its record
-            return
+        if not doc.get("_publish"):
+            try:
+                await self._train_once(run_id, doc)
+            except BaseException:
+                self._staging(run_id).unlink(missing_ok=True)
+                raise
+            doc = self._fresh(run_id)
+        # From here on a restart comes back to this point and never trains again.
+        if not await self._thread(self._publish, run_id, doc["_publish"]):
+            raise Failed("invalid_weights")
+        doc = self._fresh(run_id)
+        doc.update(status="validating", weights=doc["_publish"], _publish=None)
+        self.runs.save(doc, now())
+
+    async def _train_once(self, run_id: str, doc: dict):
+        """One attempt. Ends with verified weights in staging and that fact saved."""
         with self._scratch() as scratch:
             source = await self._export(doc, scratch)
             data = await self._data(doc, PARTS[:1])
@@ -426,14 +444,13 @@ class Training:
                 )  # fmt: skip
             finally:
                 self._flush(run_id, result)
-        doc = self._fresh(run_id)
+        self._fresh(run_id)
         if result.code:
             raise Failed(result.code)
+        await self._thread(self._sync)  # the file's name must outlive a power cut too
+        doc = self._fresh(run_id)
         doc["_publish"] = {"bytes": result.bytes, "sha256": result.sha256}
         self.runs.save(doc, now(), visible=False)
-        if not await self._thread(self._publish, run_id, doc["_publish"]):
-            raise Failed("invalid_weights")
-        self._trained(run_id)
 
     def _flush(self, run_id: str, result: Result | None = None):
         """Save the points that arrived since the last time, and at the end the output."""
@@ -448,21 +465,24 @@ class Training:
     def _staging(self, run_id: str) -> Path:
         return self.weights / f".staging-{run_id}"
 
-    def _publish(self, run_id: str, wanted: dict) -> bool:
-        """Put finished weights in place. Safe to repeat. False if they are not there."""
-        final, staging = self.weights / run_id, self._staging(run_id)
-        if not final.exists():
-            if not staging.exists() or hash_file(staging) != wanted:
-                return False
-            with folder(self.weights) as here:
-                rename_new(staging.name, here, final.name, here)
-                os.fsync(here)
-        return hash_file(final) == wanted
+    def _sync(self):
+        with folder(self.weights) as here:
+            os.fsync(here)
 
-    def _trained(self, run_id: str):
-        doc = self._fresh(run_id)
-        doc.update(status="validating", weights=doc["_publish"], _publish=None)
-        self.runs.save(doc, now())
+    def _publish(self, run_id: str, wanted: dict) -> bool:
+        """Put finished weights in place. Safe to repeat. False if they are missing or changed."""
+        final, staging = self.weights / run_id, self._staging(run_id)
+        try:
+            if not os.path.lexists(final):
+                if hash_file(staging) != wanted:
+                    return False
+                with folder(self.weights) as here:
+                    rename_new(staging.name, here, final.name, here)
+                    os.fsync(here)
+            return hash_file(final) == wanted
+        except OSError as problem:
+            log.error("weights of run=%s: %s", run_id, problem.strerror)
+            return False
 
     async def _do_validating(self, run_id: str):
         value = await self._score(self._fresh(run_id), PARTS[:2], "validation_start")

@@ -1,7 +1,9 @@
 import asyncio
+import os
 import subprocess
 import tempfile
 import textwrap
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -191,6 +193,7 @@ class BadJobTest(TrainBoxCase):
             ("twice", b'{"step":2,"step":3,"loss":1}\\n', "invalid_metrics"),
             ("done early", b'{"trained":true}\\n', "invalid_metrics"),
             ("no end", b'{"step":2', "invalid_metrics"),
+            ("odd value", b'{"invalid":[]}\\n', "invalid_metrics"),
         ):
             with self.subTest(name):
                 await self.expect(code, find + f"""
@@ -308,6 +311,51 @@ class GateTest(TrainBoxCase):
         with self.assertRaises(asyncio.CancelledError):
             await job
         self.assertEqual(result.output, "so far\n")
+
+    async def test_cancelling_at_any_moment_leaves_nothing(self):
+        """Also while the job starts, and twice while it is being cleaned up."""
+        self.write("report(1, 1.0); weights.write_bytes(bytes(5 << 20))\nimport time; time.sleep(0.3)")
+
+        def pipes():
+            links = []
+            for name in os.listdir("/proc/self/fd"):
+                try:
+                    links.append(os.readlink(f"/proc/self/fd/{name}"))
+                except FileNotFoundError:
+                    pass
+            return sum(link.startswith("pipe") for link in links)
+
+        ended, real = [], self.box._gone
+
+        async def gone(group):
+            await asyncio.sleep(0.05)
+            await real(group)
+            ended.append(1)
+
+        before = pipes()
+        with patch.object(self.box, "_gone", gone):
+            for number in range(24):
+                with self.subTest(number):
+                    ended.clear()
+                    job = asyncio.create_task(self.box.train(
+                        self.source, {}, {}, self.staging, Result(), lambda *_: None, None))  # fmt: skip
+                    await asyncio.sleep(number * 0.03)
+                    job.cancel()
+                    await asyncio.sleep(0.02)
+                    job.cancel()
+                    await asyncio.wait({job})
+                    self.assertTrue(job.cancelled() or number > 12, job)
+                    self.assertTrue(ended or number == 0)
+                    self.assertEqual(pipes(), before)
+                    self.assertFalse([t for t in threading.enumerate() if "_copy" in str(t)])
+
+    async def test_the_output_of_a_broken_sandbox_is_not_shown(self):
+        self.write()
+        result = Result()
+        with self.assertRaises(SandboxError):
+            await self.box.train(self.source, {"train": self.home / "not-there"}, {}, self.staging,
+                                 result, None, None)  # fmt: skip
+        self.assertIsNone(result.output)
 
     async def test_the_sweep_fails_closed(self):
         self.box.sweep()

@@ -39,6 +39,22 @@ def user_bus() -> dict[str, str]:
     }  # fmt: skip
 
 
+async def uninterrupted(cleanup):
+    """Finish this cleanup even if cancelled meanwhile, and only then pass the cancellation on."""
+    running, cancelled = asyncio.ensure_future(cleanup), None
+    while not running.done():
+        try:
+            await asyncio.shield(running)
+        except asyncio.CancelledError as problem:
+            cancelled = problem
+        except Exception:
+            pass  # raised below
+    result = running.result()
+    if cancelled:
+        raise cancelled
+    return result
+
+
 def memory_used(group: Path) -> int:
     """Summed PSS of every process in the scope."""
     total = 0
@@ -152,14 +168,18 @@ class TestBox:
                 os.write(release, b"g")
                 stopped = await self._watch(process, group)
             finally:
-                self._kill(process, group)
-                await process.wait()
-                output, truncated = await reading
-                await self._gone(group)
+                output, truncated = await uninterrupted(self._end(process, group, reading))
             return self._result(process.returncode, stopped, self._read(report), output, truncated)
         finally:
             os.close(report)
             os.close(release)
+
+    async def _end(self, process, group: Path | None, reading) -> tuple[bytes, bool]:
+        self._kill(process, group)
+        await process.wait()
+        output = await reading
+        await self._gone(group)
+        return output
 
     async def _collect(self, stream) -> tuple[bytes, bool]:
         kept, truncated = bytearray(), False

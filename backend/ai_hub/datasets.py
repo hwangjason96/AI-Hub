@@ -176,6 +176,8 @@ class Datasets:
         self.snapshots = data / "snapshots"
         for path in (self.root, self.snapshots):
             path.mkdir(mode=0o700, exist_ok=True)
+        for left in data.glob("preview-*"):  # from a hub that died
+            shutil.rmtree(left, ignore_errors=True)
 
     def prepare(self, project_ids: list[str]):
         """Every project has a folder to put files in."""
@@ -195,7 +197,7 @@ class Datasets:
         """What models may know about the data: training rows only. Never fails a task."""
         try:
             with tempfile.TemporaryDirectory(
-                dir=self.data, prefix="training-", ignore_cleanup_errors=True
+                dir=self.data, prefix="preview-", ignore_cleanup_errors=True
             ) as scratch:
                 return await in_thread(self._preview, project_id, Path(scratch))
         except DataError as problem:

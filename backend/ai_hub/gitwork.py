@@ -183,8 +183,12 @@ class Git:
             main = self.rev(repo, MAIN)
             if not main:
                 return None, set()
-            listing = self.run(repo, "ls-tree", "-z", "--name-only", main, "--", *wanted).stdout
-            return main, {name.decode() for name in listing.split(b"\0")[:-1]}
+            found = set()
+            for entry in self.run(repo, "ls-tree", "-z", main, "--", *wanted).stdout.split(b"\0")[:-1]:
+                info, path = entry.split(b"\t", 1)
+                if info.split()[1] == b"blob":  # not a folder of that name
+                    found.add(path.decode())
+            return main, found
 
     def files(
         self, project, commit: str, limit: int | None = None

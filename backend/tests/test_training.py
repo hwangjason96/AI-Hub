@@ -90,11 +90,16 @@ class TrainingCase(ProjectCase):
 
     def commit(self, name="Digits", config=CONFIG, code=CODE, **more):
         repo = self.networks / name
-        for path, text in {"training.json": config, "train.py": code, **more}.items():
-            if text is None:
-                (repo / path).unlink(missing_ok=True)
-                continue
+        wanted = {"training.json": config, "train.py": code, **more}
+        for path in [path for path, text in wanted.items() if text is None]:
+            if (repo / path).is_file():
+                (repo / path).unlink()
+            if (repo / path).parent != repo:
+                (repo / path).parent.rmdir()
+            del wanted[path]
+        for path, text in wanted.items():
             text = text if isinstance(text, (str, bytes)) else json.dumps(text)
+            (repo / path).parent.mkdir(exist_ok=True)
             (repo / path).write_bytes(text if isinstance(text, bytes) else text.encode())
         self.git(name, "add", "-A")
         self.git(name, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x")
@@ -262,6 +267,7 @@ class RunTest(TrainingCase):
                 self.assertEqual(doc["output"], "said")
                 self.assertEqual((doc["metrics_count"], doc["validation"]), (2, None))
                 self.assertEqual(doc["weights"] is None, phase == "train")
+                self.assertEqual(list(self.config.data.glob("weights/.*")), [])
                 self.assertEqual(doc["actions"], [])
         self.acts = {}
         doc = await self.until(await self.started(project_id), "completed")
@@ -536,6 +542,8 @@ class RestartTest(TrainingCase):
         await self.shut()
         (self.config.data / "training-left").mkdir()
         (self.config.data / "snapshots/unused").mkdir()
+        (self.config.data / "weights" / f".staging-{new_id()}").write_text("left")
+        (self.config.data / "preview-left").mkdir()
 
         def broken(_):
             raise SandboxError("left")
@@ -550,6 +558,49 @@ class RestartTest(TrainingCase):
         doc = await self.until(run_id, "completed")
         self.assertTidy(run_id)
         self.assertEqual(os.listdir(self.config.data / "snapshots"), [doc["data_id"]])
+        self.assertEqual(list(self.config.data.glob("preview-*")), [])
+
+    async def test_lost_or_changed_weights_are_not_trained_again(self):
+        project_id = await self.ready()
+        for name, spoil in {
+            "changed": lambda path: path.write_text("changed"), "gone": lambda path: path.unlink(),
+            "link": lambda path: (path.unlink(), path.symlink_to("/etc/hostname")),
+            "folder": lambda path: (path.unlink(), path.mkdir()),
+        }.items():  # fmt: skip
+            with self.subTest(name):
+                self.calls.clear()
+                reached = asyncio.Event()
+
+                def publish(*_):
+                    self.hub.training.worker.get_loop().call_soon_threadsafe(reached.set)
+                    raise asyncio.CancelledError  # the hub dies before the weights are moved
+
+                with patch.object(self.hub.training, "_publish", publish):
+                    run_id = await self.started(project_id)
+                    await asyncio.wait_for(reached.wait(), 10)
+                    await self.shut()
+                spoil(self.config.data / "weights" / f".staging-{run_id}")
+                await self.boot()
+                doc = await self.until(run_id, "failed")
+                self.assertEqual((doc["error"]["code"], doc["attempt"]), ("invalid_weights", 1))
+                self.assertEqual(self.calls, ["train"])
+
+    async def test_a_stop_that_cannot_be_finished_waits(self):
+        project_id, turns = await self.ready(), []
+        self.acts = {"train": self.hang}
+        run_id = await self.started(project_id)
+        await self.until(run_id, "training")
+
+        async def broken(*_):
+            turns.append(1)
+            raise OSError(5, "x")
+
+        with patch.object(self.hub.training, "_end_stop", broken):
+            await self.stop(run_id)
+            await asyncio.sleep(0.3)
+        self.assertEqual(len(turns), 1)
+        await self.restart()
+        await self.until(run_id, "stopped")
 
 
 class RequestTest(TrainingCase):
@@ -618,14 +669,19 @@ class RequestTest(TrainingCase):
         for name, change, code in (
             ("no config", {"config": None}, "training_missing"),
             ("no code", {"config": CONFIG, "code": None}, "training_missing"),
-            ("config", {"config": {"data": "x", "settings": {}}}, "invalid_training_config"),
-            ("long text", {"config": CONFIG, "big__py": "x" * 70_000}, "context_limit"),
+            ("folder for config", {"config": None, "training.json/a.json": "{}"}, "training_missing"),
+            ("folder for code", {"training.json/a.json": None, "config": CONFIG, "code": None,
+                                 "train.py/a.py": "x"}, "training_missing"),
+            ("long text", {"train.py/a.py": None, "big__py": "x" * 70_000}, "context_limit"),
             ("large", {"big__py": b"\0" * (17 << 20)}, "context_limit"),
         ):
             with self.subTest(name):
                 self.commit(**{k.replace("__", "."): v for k, v in change.items()})
                 await refused(code)
-        self.commit(**{"big.py": None})
+        with self.subTest("config"):
+            self.commit(config={"data": "x", "settings": {}}, **{"big.py": None})
+            await refused("invalid_training_config")
+        self.commit()
         self.assertTrue((await self.runs(project_id))[1]["ready"])
         with self.subTest("edited by hand"):
             (repo / "note").write_text("mine")

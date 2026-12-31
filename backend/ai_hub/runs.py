@@ -132,6 +132,11 @@ class Runs:
     def data_ids(self) -> set[str]:
         return {r[0] for r in self.db.execute("SELECT data_id FROM runs WHERE data_id IS NOT NULL")}
 
+    def publishing(self) -> set[str]:
+        """Runs whose finished weights may still have to be put in place."""
+        docs = map(self._doc, self.db.execute(f"SELECT * FROM runs WHERE {BUSY}"))
+        return {doc["run_id"] for doc in docs if doc.get("_publish")}
+
     @staticmethod
     def summary(doc: dict) -> dict:
         return {k: doc[k] for k in SUMMARY} | {"actions": actions(doc)}

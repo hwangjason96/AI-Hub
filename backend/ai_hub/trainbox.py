@@ -18,7 +18,7 @@ from pathlib import Path
 
 from .agents import unique
 from .run_training import MAX_POINTS, MAX_STEP, number
-from .testbox import MEMORY, SandboxError, TestBox, user_bus
+from .testbox import MEMORY, SandboxError, TestBox, uninterrupted, user_bus
 
 SCRIPT = Path(__file__).with_name("run_training.py")
 SCRATCH = 512 << 20
@@ -97,8 +97,9 @@ class Protocol:
         elif self.done:
             raise ValueError  # nothing may follow the last record
         elif fields == {"invalid"}:
-            self.fail({"weights": "invalid_weights", "limit": "resource_limit"}.get(
-                record["invalid"], self.invalid))  # fmt: skip
+            known = {"weights": "invalid_weights", "limit": "resource_limit"}
+            what = record["invalid"]
+            self.fail(known.get(what, self.invalid) if isinstance(what, str) else self.invalid)
         elif not self.training:
             if fields != {"score"}:
                 raise ValueError
@@ -177,11 +178,11 @@ class TrainBox(TestBox):
             mounts += ["--ro-bind", str(weights), "/weights"]
 
         proto, stop_copy = Protocol(training, report), threading.Event()
-        ours, theirs = [], []
+        ours, theirs, released = [], [], False
         process = group = stopped = None
         reading = {}
         try:
-            for mine in (0, 1, 0) if training else (0, 1):  # results, gate, weights
+            for mine in (0, 1, 0):  # results, gate, weights
                 pair = os.pipe()
                 ours.append(pair[mine])
                 theirs.append(pair[1 - mine])
@@ -199,6 +200,8 @@ class TrainBox(TestBox):
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
                 start_new_session=True,
             )  # fmt: skip
+            if not training:
+                os.close(ours[2])
         except BaseException:
             for fd in ours:
                 os.close(fd)
@@ -206,44 +209,53 @@ class TrainBox(TestBox):
         finally:
             for fd in theirs:
                 os.close(fd)
-        release = ours[1]
+        results, release, weights_in = ours
         try:
-            stream = asyncio.StreamReader()
-            await asyncio.get_running_loop().connect_read_pipe(
-                lambda: asyncio.StreamReaderProtocol(stream), os.fdopen(ours[0], "rb", buffering=0)
-            )
-            reading["lines"] = asyncio.create_task(proto.read(stream))
             reading["output"] = asyncio.create_task(self._collect(process.stdout))
             if training:
                 reading["weights"] = asyncio.create_task(asyncio.to_thread(
-                    self._copy, ours[2], staging, proto, stop_copy, asyncio.get_running_loop()
+                    self._copy, weights_in, staging, proto, stop_copy, asyncio.get_running_loop()
                 ))  # fmt: skip
-            try:
-                group = await self._group(process, unit)
-                await self._at_gate(process, group, proto, writable)
-                os.write(release, b"g")
-                stopped = await self._watch(process, group, seconds, proto.trouble, tick)
-            finally:
-                self._kill(process, group)
-                await process.wait()
-                try:
-                    await self._gone(group)
-                finally:
-                    # Everything that held the pipes is gone, so they end by themselves.
-                    _, late = await asyncio.wait(reading.values(), timeout=20)
-                    stop_copy.set()
-                    if training and reading["output"].done():
-                        output, result.truncated = reading["output"].result()
-                        result.output = output.decode(errors="replace")
-                    if late:
-                        raise SandboxError("the training job's pipes did not end")
+            stream = asyncio.StreamReader()
+            await asyncio.get_running_loop().connect_read_pipe(
+                lambda: asyncio.StreamReaderProtocol(stream), os.fdopen(results, "rb", buffering=0)
+            )
+            reading["lines"] = asyncio.create_task(proto.read(stream))
+            group = await self._group(process, unit)
+            await self._at_gate(process, group, proto, writable)
+            os.write(release, b"g")
+            released = True
+            stopped = await self._watch(process, group, seconds, proto.trouble, tick)
         finally:
             os.close(release)
+            await uninterrupted(self._end_all(process, group, reading, stop_copy, proto))
+            # Before the gate opens, the output is the sandbox's own and may name private folders.
+            if training and released:
+                output, result.truncated = reading["output"].result()
+                result.output = output.decode(errors="replace")
         reading["lines"].result()
         if training:
             result.bytes, result.sha256 = reading["weights"].result()
         result.score = proto.score
         result.code = stopped or self._judge(proto, process.returncode, training, result.bytes)
+
+    async def _end_all(self, process, group, reading: dict, stop_copy, proto: Protocol):
+        """Afterwards no process, reader or thread of this job is left."""
+        self._kill(process, group)
+        await process.wait()
+        try:
+            await self._gone(group)
+        finally:
+            # Everything that held the pipes is gone, so they end by themselves.
+            _, late = await asyncio.wait(reading.values(), timeout=20)
+            stop_copy.set()
+            proto.exporting.set()
+            for task in late:
+                if task is not reading.get("weights"):  # a thread, which sees stop_copy
+                    task.cancel()
+            await asyncio.gather(*late, return_exceptions=True)
+        if late:
+            raise SandboxError("the training job's pipes did not end")
 
     @staticmethod
     def _judge(proto: Protocol, code: int, training: bool, size: int) -> str | None:
