@@ -11,8 +11,15 @@ export function state(run) {
   return run.final ? 'Final · ' + label(run.final.status) : label(run.status)
 }
 
+function compact(value) {
+  if (value == null) return '—'
+  const [digits, power] = value.toExponential(3).split('e')
+  if (+power < -4 || +power >= 6) return Number(digits) + 'e' + power
+  return String(Number(value.toPrecision(4)))
+}
+
 function scores(run) {
-  return 'Validation ' + (run.validation ?? '—') + ' · Final ' + (run.final?.value ?? '—')
+  return 'Validation ' + compact(run.validation) + ' · Final ' + compact(run.final?.value)
 }
 
 export function historyRow(button, run) {
@@ -26,7 +33,7 @@ function tick(x, y, value, anchor = 'end') {
   node.setAttribute('x', x)
   node.setAttribute('y', y)
   node.setAttribute('text-anchor', anchor)
-  node.textContent = String(value).length > 10 ? value.toExponential(2) : value
+  node.textContent = compact(value)
   return node
 }
 
@@ -44,7 +51,7 @@ function chart(points, count) {
   const lowest = points.reduce((a, b) => a.loss <= b.loss ? a : b)
   const low = lowest.loss
   const high = Math.max(...points.map(p => p.loss))
-  const describe = p => p.loss + ' at step ' + p.step
+  const describe = p => compact(p.loss) + ' at step ' + p.step
   write('#lossSummary', 'First loss ' + describe(first) + ' · Latest ' + describe(last) +
     ' · Lowest ' + describe(lowest) + (count > points.length ?
       '\nSampled · Showing ' + points.length + ' of ' + count + ' points.' : ''))

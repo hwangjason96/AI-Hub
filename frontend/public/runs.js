@@ -57,12 +57,32 @@ export function initRuns(api) {
   function remember(run) {
     if (run.project_id !== current.id || run.version < current.versions.get(run.run_id)) return false
     current.versions.set(run.run_id, run.version)
+    if (!current.sending) {
+      const { pending, stopping } = current
+      if (stopping?.id === run.run_id && !run.actions.includes('stop')) current.stopping = null
+      if (pending?.id === run.run_id) {
+        const { action_id, version } = pending.body
+        const accepted = !version || run.final?.action_id === action_id
+        if (accepted || run.version > version) {
+          current.pending = null
+          current.message = accepted ? '' : 'Run changed. Review the latest results before deciding again.'
+          if (!version && selected === pending.selection) select(run.run_id)
+        }
+      }
+    }
     const row = rows.get(run.run_id)
     if (row) historyRow(row, run)
     return true
   }
 
   function history(list, older = false) {
+    // A disjoint first page may have skipped runs before the old cursor.
+    if (!older && rows.size && list.next && !list.runs.some(run => rows.has(run.run_id))) {
+      page?.abort()
+      page = null
+      rows.clear()
+      $('#runList').replaceChildren()
+    }
     // Insert new runs ahead of the pages already open. Keep focused rows in place.
     let previous
     for (const run of list.runs) {
@@ -115,15 +135,16 @@ export function initRuns(api) {
 
       let ended = false
       const ids = new Set([active?.run_id, current.receipt])
+      if (listing && !current.sending) {
+        if (current.pending?.body.version) ids.add(current.pending.id)
+        ids.add(current.stopping?.id)
+      }
       if (listing || !displayed || displayed.version < current.versions.get(selected)) ids.add(selected)
       await Promise.all([...ids].filter(Boolean).map(async id => {
         const run = await get('runs/' + id)
         if (read !== controller) return
         if (run.run_id !== id || !remember(run)) throw new Error('Old snapshot')
         if (id === current.receipt) current.receipt = null
-        // A late Stop retry must never block stopping a later job.
-        const stop = current.stopping
-        if (stop?.id === id && !current.sending && !run.actions.includes('stop')) current.stopping = null
         if (!terminal(run)) active = run
         else if (active?.run_id === id) {
           active = null

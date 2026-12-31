@@ -126,6 +126,125 @@ class RunTests(BarrackPage):
         self.assertGreater(len(self.pages), count)
         expect(self.rows).to_contain_text("Completed")
 
+    def test_lost_responses_after_train_and_final_acceptance(self):
+        old = self.add()
+
+        def start(route):
+            if route.request.method == "GET":
+                return self.listing(route)
+            run = self.add(run_id=route.request.post_data_json["run_id"], head="b"*40)
+            self.runs[:] = [run, old]
+            route.abort()
+
+        def score(route):
+            job = final_job("completed", .75)
+            job["action_id"] = route.request.post_data_json["action_id"]
+            self.runs[0].update(version=6, final=job, actions=[])
+            route.abort()
+
+        self.page.route(self.base, start)
+        self.page.route("**/final", score)
+        self.show()
+        self.train.click()
+        expect(self.find("#runState")).to_contain_text("bbbbbbbb")
+        expect(self.train).to_be_enabled()
+        expect(self.final).to_be_enabled()
+        expect(self.find("#retryRun")).to_be_hidden()
+        self.page.once("dialog", lambda d: d.accept())
+        self.final.click()
+        expect(self.find("#scores")).to_contain_text("Final 0.75")
+        expect(self.train).to_be_enabled()
+        expect(self.find("#retryRun")).to_be_hidden()
+        expect(self.find("#runNotice")).to_be_empty()
+
+    def return_after_new_runs(self, count, run, **changes):
+        self.circles.last.click()
+        expect(self.find("#projectName")).to_have_text("apple")
+        run.update(version=5, **changes)
+        for _ in range(count):
+            self.add(head="d"*40)
+        self.runs.reverse()
+        self.show()
+        expect(self.find("#runState")).to_contain_text("dddddddd")
+        expect(self.train).to_be_enabled()
+        expect(self.final).to_be_enabled()
+        expect(self.find("#retryRun")).to_be_hidden()
+
+    def test_uncertain_final_superseded_beyond_first_page(self):
+        run = self.add()
+        self.page.route("**/final", lambda r: r.abort())
+        self.show()
+        self.page.once("dialog", lambda d: d.accept())
+        self.final.click()
+        expect(self.find("#retryRun")).to_be_visible()
+        self.return_after_new_runs(20, run, prior_finals=4)
+        expect(self.find("#runNotice")).to_contain_text("Run changed")
+
+    def check_stop_return(self, count):
+        run = self.add(status="training", actions=["stop"])
+        self.page.route("**/stop", lambda r: r.abort())
+        self.show()
+        self.stop.click()
+        expect(self.find("#retryRun")).to_be_visible()
+        self.return_after_new_runs(count, run, status="stopped", actions=[])
+        expect(self.find("#runNotice")).to_be_empty()
+
+    def test_uncertain_stop_in_history(self):
+        self.check_stop_return(1)
+
+    def test_uncertain_stop_beyond_first_page(self):
+        self.check_stop_return(20)
+
+    def test_new_merged_task_refreshes_training(self):
+        self.reason = dict(code="training_missing", message="Missing training")
+        self.show()
+        expect(self.train).to_be_disabled()
+        self.page.route("**/projects/*/tasks", lambda r: r.abort())
+        prompt = self.find("#modify textarea")
+        prompt.fill("Add training")
+        prompt.press("Enter")
+        expect(self.find("#retryModify")).to_be_visible()
+        self.reason = None
+        self.projects[0]["current_task"].update(task_id=str(uuid4()), type="modify")
+        expect(self.find("#currentTask")).to_contain_text("Modify · Merged")
+        expect(self.train).to_be_enabled()
+        expect(self.find("#availability")).to_be_empty()
+
+    def test_disjoint_history_refresh(self):
+        self.add()
+        self.show()
+        self.find("#llm").click()
+        for _ in range(21):
+            self.add()
+        self.runs.reverse()
+        self.find("#training").click()
+        expect(self.find("#older")).to_be_visible()
+        expect(self.rows).to_have_count(20)
+        self.find("#older").click()
+        expect(self.rows).to_have_count(22)
+        expect(self.find("#older")).to_be_hidden()
+
+    def test_compact_numbers_and_exact_table(self):
+        points = [dict(step=1, loss=1.0300000000000002), dict(step=2, loss=.123456789)]
+        self.add(metrics=points, metrics_count=2, validation=-.000000123456,
+                 final=final_job("completed", 12345678), actions=[])
+        self.show()
+        expect(self.find("#ticks text")).to_have_text(["0.1235", "1", "1.03", "2"])
+        expect(self.find("#lossSummary")).to_have_text(
+            "First loss 1.03 at step 1 · Latest 0.1235 at step 2 · Lowest 0.1235 at step 2")
+        scores = "Validation -1.235e-7 · Final 1.235e+7"
+        expect(self.find("#scores")).to_have_text(scores)
+        expect(self.rows.first).to_contain_text(scores)
+        expect(self.find("#values tbody td")).to_have_text(["1", "1.0300000000000002", "2", "0.123456789"])
+
+    def test_loss_title_clear_of_top_tick(self):
+        self.page.set_viewport_size(dict(width=1600, height=900))
+        self.add(metrics=[dict(step=1, loss=0), dict(step=2, loss=1.0300000000000002)], metrics_count=2)
+        self.show()
+        title = self.find("#loss text").first.bounding_box()
+        tick = self.find("#ticks text").nth(2).bounding_box()
+        self.assertGreater(tick["y"] - title["y"] - title["height"], 4)
+
     def test_chart_cases(self):
         cases = [[], [0], [-1, -1], [-4, -3, -6], [1.79e308, 0, -1.79e308]]
         for i, losses in enumerate(cases):
@@ -339,6 +458,18 @@ class RunTests(BarrackPage):
             else:
                 expect(self.find("#runState")).to_contain_text("aaaaaaaa")
 
+    def assert_no_run_reads(self):
+        reads = []
+
+        def record(request):
+            if request.method == "GET" and (request.url.startswith(self.base) or "/api/runs/" in request.url):
+                reads.append(request.url)
+
+        self.page.on("request", record)
+        self.page.wait_for_timeout(2300)  # Longer than one active poll interval.
+        self.page.remove_listener("request", record)
+        self.assertEqual(reads, [])
+
     def test_archive_run_busy_and_forbidden_on_return(self):
         self.add(status="training", actions=["stop"])
         self.show()
@@ -349,11 +480,13 @@ class RunTests(BarrackPage):
         expect(self.find("#projectStatus")).to_contain_text("training")
         expect(self.stop).to_be_enabled()
         self.find("#llm").click()
+        self.assert_no_run_reads()
         self.page.route(self.base, lambda r: r.fulfill(status=403))
         self.find("#training").click()
         expect(self.find("#access")).to_be_visible()
         expect(self.stop).to_be_disabled()
         expect(self.find("#archive")).to_be_disabled()
+        self.assert_no_run_reads()
 
     def test_active_final_outside_page_and_visibility(self):
         for _ in range(20):
@@ -376,6 +509,7 @@ class RunTests(BarrackPage):
         }""")
         count = len(self.pages)
         run.update(version=5, actions=[], final=final_job("completed", 1.5))
+        self.assert_no_run_reads()
         self.page.evaluate("hide(false)")
         expect(self.find("#scores")).to_contain_text("Final 1.5")
         self.assertGreater(len(self.pages), count)

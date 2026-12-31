@@ -230,7 +230,7 @@ export function initTasks(api, merged) {
       if (task.project_id === state.id && (projectRead || task.task_id === state.idToRead)) {
         const refreshing = state.refreshing
         if (accept(state, task) && (refreshing || displayed !== state.task)) {
-          if (task.status === 'merged' && displayed.status !== 'merged') merged()
+          if (task.status === 'merged' && (displayed.status !== 'merged' || displayed.task_id !== task.task_id)) merged()
           display(state.task)
         }
       }
