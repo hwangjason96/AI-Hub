@@ -602,3 +602,92 @@ Draw loss against actual step in responsive inline SVG without libraries. Label 
 **Score final month** requires confirmation naming the run, dates and `prior_finals`. Explain that repeated use to choose a model makes the month less useful as an independent check. Never trigger it from opening a project, validation, merge or retry of Train.
 
 Refresh the list on open, return to the module, page visibility, merge and accepted actions. Poll active work every two seconds while the project is visible, including final work while top-level `status` stays `completed`. Refresh the list when it ends. Fetch a selected historical snapshot on demand. Keep the latest version per run and ignore stale responses, earlier selections and snapshots older than a receipt. Preserve uncertain requests across navigation. Follow Stage 3 **HTTP errors** for backoff, literal rendering and `403`. Switching projects, closing the page or losing the connection never stops a job.
+
+# Stage 6 · Automate
+
+## Routes
+
+Under `/api/projects/{project_id}`. Stage 1 conventions. Required fields, null if absent, [] for lists. IDs are UUIDv4, heads full commit IDs.
+
+| Request | Exact body | Result |
+| --- | --- | --- |
+| GET `/automation` optionally `?before={cycle_id}` | — | 200 snapshot below |
+| POST `/automation` | {action_id,version,action} | {project_id,session_id,version} |
+| POST `/automation/analysis` | {action_id,session_id,action} | {project_id,session_id} |
+| POST `/return` | {action_id,head,task_id} | {task_id,version} for new return task, version 1 |
+
+Send on/off/resume with displayed version, analyze/decline or confirmed main head and target merged task ID. Fresh browser action_id per decision. 202 with resulting receipt saved atomically. Exact replay 200 even after archive. Reads never trigger work or usage queries.
+
+## Snapshot
+
+Return {setting,usage,current,session,sessions,cycles,next,versions}. Global setting and usage. Newest starts first (versions by merge time), ties by ID ascending.
+
+- setting {version,server_at,owner,status,actions,reason,next_at,waiting_on,pauses}. Version starts at 1, advances on owner, state, pause, deadline or action changes. owner {project_id,name,session_id} through stopping. Project-specific actions and reason. reason is first On error {code,message} when unavailable while off or owned elsewhere.
+- off allows on if eligible. On reserves one project and opens a session. waiting (clock or workers), checking (preflight), running and paused allow owner off. paused adds resume for manual blockers below. stopping and other owners allow nothing.
+- While waiting next_at = max(now,last actual start + 1h), even across Off/On and restart. First due now. Never overlap or catch up. waiting_on {project_id,name,kind,status} identifies first blocker (task then run, active before queued, FIFO). Wait without preflight or calls until both workers idle and queues empty, including approval waits and Final. Recheck before dispatch. Respect FIFO once started.
+- current is unfinished cycle. cycles lists up to 20 finished after cursor (exclusive). next is last cycle_id if more.
+- session is latest. sessions lists latest 10. versions {head,items} gives main and all merged tasks as {task_id,cycle_id,head,tag,merged_at,kind}, kind merge/undo/return.
+
+## Cycle
+
+{cycle_id,session_id,project_id,number,started_at,finished_at,phase,task_id,run_id,undo_task_id,base,head,tag,score,baseline,validation,comparison,outcome,summary,pending,calls,error}
+
+Number from 1 per session at dispatch. phase baseline → done or task → train → compare → optional undo → done. IDs link modify, training and automatic return. base and head are original and merged commits, tag is merge/<task_id>. Stage 2 score, baseline {run_id,head,validation}, numeric validation, short text summary, pending Stage 3 findings, charged call counts by model, safe error {code,message}. Terminal outcome baseline/kept/undone/discarded/failed/stopped/handed_off. Freeze finished cycles.
+
+Before usage checks find latest completed validation excluding undos for this project, main Git tree, exact score and today’s comparison ID. Include manual runs. Synthetic uses seed. Dated hashes validation start and training and validation partitions only (names and bytes). Derive legacy values from verified snapshots. If absent run a baseline-only cycle on main without usage checks. Failure pauses baseline_failed.
+
+Otherwise check usage then start automatic modify. Train the exact tagged merge once under Stage 5. Changed comparison ID mid-cycle gives changed and keep. Else take validation minus baseline validation, reversed for lower-is-better. Below negative margin gives worse and undo, above margin better, else within_margin, including equality. Never round. Keep both. Undo project training or validation failures too, pass reason to next plan. No repair run. Explicit Stop keeps main, ends stopped and pauses run_stopped.
+
+## Tasks and safety
+
+Add cycle_id to task snapshots and run summaries/snapshots, automatic boolean to tasks (old defaults null/false). Automatic actions []. Keep Stage 4 budgets, fallback, votes and independent fallback audit. Auto-approve after critique. Plan from goal, last result, unresolved bugs, risks and remedies. Review surviving Gemini fallback and minor diffs first, retaining until a later plan succeeds. Pause context_limit if they cannot fit. Forbid changes to score meaning or evaluation generation in planning and audit.
+
+At tests enforce Stage 5 contract and export limits, unchanged mode and seed. Require first valid loss within five minutes and instruct writers accordingly. Stop check at first report. Use separate sandbox scope prefix, training partition only, never concurrent with training jobs. Project failure goes to audit with output as blocking. Data or sandbox trouble pauses instead. Fix only blocking findings with affected owners, two rounds max. Discard if blockers remain without Fix or no blockers but Merge unavailable. Failed model workflow ends failed.
+
+On passing Gemini audit allow one minor edit to the finding’s existing regular text file in its layer under normal edit limits. Hub applies privately at step minor and repeats all tests and training checks. Success permits merge with original audit, no extra call. Otherwise retain audited head and log pending finding. Keep normal merge checks elsewhere.
+
+Type return restores selected verified merge tree (undo uses base atop exact bad merge). queued → running at merge → merged/failed. Manual cancel only while queued. Run ahead of queues and independently of another project waiting for user input. No preview, models or training. New single-parent commit atop confirmed main via ordinary branch, journal, recovery and merge/<new task_id>. Preserve history. Never overwrite hand edits or unexpected refs.
+
+Save IDs before dispatch. Complete all sweeps and recovery before any worker starts. Reconcile once by ID. Allowlist model inputs and cycle history using permitted Stage 5 context and structured fields above only. Run inputs limited to run_id, head, tree, validation, comparison and sanitized training/validation errors. Never copy run snapshots, raw logs, data_id, final rows, filenames from Final, final boundaries, counts, errors or scores. Final stays manual.
+
+## Usage and pauses
+
+usage keyed claude/gpt/gemini, each {observed_at,weekly,five_hour,status,message}. Windows {used_percent,reset_at}, unrounded account totals 0–100. Status known/unknown/sign_in_required/limit_reached/overage. Keep paid extras disabled.
+
+Save usage after every call. Parse Claude rate_limit_event even on successful chat and manual tasks. Before cycle model work and every automatic launch including retries, fallback and votes check saved readings and refresh GPT and Gemini free. Reuse Claude only under five minutes old and before reset. Otherwise one tiny isolated probe only after free checks pass and no cap, limit or manual blocker applies. Count separately even on failure.
+
+pauses lists {code,model,message,reset_at,check_at} in this order then model order above. Save deadlines across restart.
+
+- overage (isUsingOverage true), sign_in_required require correction and Resume. Off cannot clear overage.
+- weekly_cap at ≥80%, limit_reached at ≥100% five-hour or provider rejection. Wait until reset then recheck. Without reset check every 30 minutes until renewed. Resume cannot bypass.
+- usage_unknown on missing/invalid weekly or failed probe. Recheck after 30 minutes, no earlier probe.
+- repo_changed, repo_error, sandbox_error, data_missing, invalid_data, data_changed, disk_full, context_limit, internal_error require correction and Resume.
+- baseline_failed, repeated_failures, run_stopped require Resume for next eligible cycle. Three consecutive failed, discarded or project-failure undone cycles trigger repeated_failures. Show reasons. Valid worse scores break streak. Resume resets count.
+
+Finish current step, hold chain until all clear. Task status paused releases slot. Requeue at saved step with same input and votes, no fallback for quota or login, no repeated answered calls. Manual use unaffected.
+
+## Off and analysis
+
+Persist stopping immediately. No new automatic step or decision. Finish started merge or undo. Cancel never-started tasks. Finish any other running step then clear automatic, retain cycle_id and ordinary gate actions if reached, otherwise leave unfinished work paused (including already paused). Manual paused actions resume → queued at saved step or cancel. Clean up branches and pending votes even on requeued cancellation. Stop queued training. Finish running job including validation and keep without undo. Record handed_off for transferred work, stopped for interrupted sequences. Close session, release owner and offer analysis together.
+
+Session {session_id,project_id,started_at,finished_at,elapsed_seconds,cycles,calls,probes,analysis}. Whole seconds through Off including downtime, cycles started, charges by model excluding probes, integer Claude probes. analysis {status,actions,requested_at,finished_at,text,error}. offered allows analyze/decline, declined allows analyze. unavailable while active, queued/running/completed/failed allow nothing. Same error shape as cycle.
+
+Ask “Automation ran for x hours and y minutes. Do you want an analysis of the workflow?” Whole hours and remaining minutes. Yes queues one manual tool-free GPT report from frozen safe session counts and recent details covering cycles, changes, outcomes, validation, handoffs, errors and calls. No declines. Keep logs either way. Recover queued reports, publish saved answers, fail interrupted launches with interrupted. Never repeat.
+
+## HTTP errors
+
+First match, serialized. Default 409.
+
+1. Stage 1 access, route, media checks. 400 invalid_request for malformed JSON, duplicate/missing/extra fields, invalid types, IDs, heads, actions, nonpositive/noninteger versions or invalid/repeated/unknown query parameters.
+2. Replay same Stage 6 action_id, path and body else action_id_conflict for reuse.
+3. 404 project_not_found for missing/pending/archived, then 404 session_not_found, cycle_not_found or version_not_found for unknown or foreign session, cursor or merged task respectively.
+4. Setting stale_automation on version mismatch, then automation_busy for different owner. Return automation_busy if reserved here. Setting or analysis wrong state gives action_not_allowed.
+5. On and return reject unfinished project task (project_busy), then training or Final (run_busy). On follows Stage 5 Train check 7.
+6. Return checks marker and clean checkout (repo_changed), confirmed head (stale_head), tag identity (repo_changed), safe target (unsafe_path), identical tree (no_change). Git failures 500 repo_error, unexpected failures 500 internal_error.
+7. Existing routes after replay, existence and stale checks before busy checks, reservation blocks Modify/archive with project_busy and Train/Final with automation_busy. Unfinished return blocks all four with project_busy. Keep Stop available.
+
+## Screen and polling
+
+Top-right Automate shows off/on/paused/stopping, disabled without selection. Show other owner with Open project, reason, step, next start, blocker, pauses, usage and resets. Follow actions. Show cycles with comparisons, errors, tags and task/run links, older pages, versions and session offers/reports. Confirm return showing both commits and new commit effect.
+
+Refresh on selection, visibility, module return and acceptance. Poll visible active work including stopping, return and reports every 2s, otherwise or on error every 30s. For hourly/reset waits use 30s and deadline from server_at. Follow new IDs with existing polls. Ignore stale selections, responses and versions below receipts. Refresh conflicts, preserve uncertain requests for exact Retry. Keep Stage 1 403 handling and Stage 5 accessible phone layout.

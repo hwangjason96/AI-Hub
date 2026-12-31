@@ -1,42 +1,37 @@
-# Stage 5 · Training runs
+# Stage 6 · Automate
 
-[Scope](../SPEC.md#training-runs) · [Training API](API.md#stage-5--training-runs)
+[Scope](../SPEC.md#automate) · [Automate API](API.md#stage-6--automate)
 
-Done when a tiny network trains on the Pi’s CPU and its loss curve appears in the project. Reopening the project restores the run, settings, commit, metrics and saved weight details.
+Done when three hourly cycles run with the page closed, the loop resumes after a Pi restart and a simulated token limit, the 80% cap pauses it, a worse validation score undoes a merge and Off offers the analysis.
 
-## 1. Define the project interface
+## 1. Put the clock on the Pi
 
-Claude builds the back end first. In network repos the compute layer owns root `training.json` and `train.py`. The hub reads settings without executing code. Inside a sandbox, `train` reports step and loss and writes final weights. A fresh sandbox calls `score` with read-only weights and the first date to evaluate. The project computes the metric defined at creation.
+Claude adds a coordinator beside the two workers. Save the owner, sessions, deadlines, usage and cycle decisions in SQLite. Save IDs before dispatch. Finish all sandbox sweeps and recovery before starting any worker.
 
-Give planning, writing and audit steps the contract, installed packages, limits and a bounded training preview. Keep previews out of web critique. Preserve Stage 4 frozen instructions and fallback. Require small offline tests with invented examples. Older projects remain editable and get migration guidance when training is unavailable.
+Reserve one trainable, idle project. Wait for both queues and workers to clear before preflight. Start at most once an hour from the last actual start, even across Off and On. Skip missed hours.
 
-## 2. Freeze the inputs
+## 2. Establish the score
 
-**Train** pins clean merged `main`, the config and project score. Serialize availability and acceptance with merges. A manual merge starts no job. Export the pinned commit for each phase. A later merge cannot change the run.
+Match today’s inputs, score definition and main Git tree to the latest accepted validation. If missing, spend this cycle training main without usage checks or model calls. Pause on failure. Allowlist inputs to history, instructions and reports. Keep Final manual and its data and results out of the loop.
 
-Jason supplies local CSVs such as `SPY.csv` outside Git. The hub checks names, file types and each row’s date. During preparation choose the latest month with at least ten distinct dates across the dataset for final scoring. Exclude later rows. Validate on the immediately preceding calendar month and train on everything earlier. Show the actual boundaries even for historical or partial months. Synthetic projects generate independent examples and skip final scoring.
+## 3. Automate the existing workflow
 
-Store three disjoint filtered partitions once per digest. Mount training alone for training, add validation for validation scoring and add the final month only for final scoring. Older rows provide lookback history. Tests and audit check prediction timing, full horizons and training-only scaling saved with the weights. The hub enforces row access but cannot detect future information hidden in a feature.
+Give GPT the goal, last result, outstanding bugs and surviving Gemini edits to review first. Ask for one change, risks and remedies. Give each required turn one complete instruction. Keep Stage 4 skips, fallback, votes, independent fallback audit and budgets.
 
-**Train** includes validation. **Score final month** requires confirmation showing the dates and all other accepted finals for that range in this project. Explain how repeated use weakens the holdout. Record even failed or stopped requests. Allow one per completed dated run using its original snapshot and weights. Keep final results out of model instructions and automatic comparisons.
+Approve automatically. Test the candidate and require a first training loss within five minutes in isolation. Send only blockers to their owners for up to two fix rounds. Retest Gemini’s optional minor edit the same way. Drop a failed edit and carry the finding forward. Merge eligible work or discard.
 
-## 3. Run and recover jobs
+Train the tagged merge. Keep changed inputs and scores within margin or better. Undo regressions and project failures in training or validation. Log why. Pause after three consecutive failures. Use a return task for undo and manual Return to version. Restore the earlier tree in a new tagged commit.
 
-Use one durable FIFO worker for training and scoring, independent of the Barrack worker. Allow one active job per project. Keep archive blocked during either kind of work. Store receipts, phases, attempts, metrics and bounded training diagnostics in SQLite. Keep private snapshots and opaque weights on disk.
+## 4. Respect limits and Off
 
-Extend the test sandbox with a trusted launcher, a separate profile and a verified startup gate. Keep test limits unchanged. This Pi has 15 GiB usable, so allow one test and one training job together. Use four threads, low CPU weight, 64 tasks, 6 GiB watched PSS and separately bounded memory-backed scratch. Allow 90 minutes for training and 15 per score. Claude measured 2.7 seconds for one step of a 3.16M-parameter transformer. That projects to 45 minutes for 1,000 steps before overhead or contention. Include this estimate in project instructions.
+Check all accounts before model work and after calls. Count Claude probes separately. Keep paid extras disabled. Pause the chain at a cap or limit, unknown usage, overage or sign-in. Release the task slot while paused. Resume at the saved step.
 
-Drain metrics, diagnostics and weights concurrently. Publish verified weights atomically after scope cleanup. Discard scoring diagnostics. Stop targets training or final independently of metric updates. Persist stops before signalling. On restart verify abandoned scopes are gone, reconcile artifacts, finish stops and restart only the interrupted phase. Keep separate loss series per training attempt. Never resume partial weights.
+Off finishes the step, cancels unstarted work and leaves unfinished tasks for the user. Finish any merge, undo or running training. Keep the run without undo. Save elapsed time and offer one GPT report.
 
-## 4. Show results in the hub
+## 5. Show and verify
 
-GPT fills **Training results** in `frontend/public` beside **Current task**. Keep Train, active status and Stop reachable while browsing **Past runs**. Show validation and final scores separately, metric direction, settings, commit, dates, weights and training diagnostics. Poll through final scoring. Draw loss against step in accessible inline SVG with a summary, sampling notice and values table. Stack panels on phones.
+GPT wires the top-right button, state, usage, cycles, versions and analysis into Barrack. Follow new tasks and runs. Keep Stop reachable on phones.
 
-## 5. Verify before review
+Use fake time, CLIs and quotas, temporary repos and tiny CPU jobs. Cover queues, restart at dispatch and Git moves, replay, Off in every phase, rollover, both score directions, exact margins, failed checks, minor edits and repeated failures. Check final-data sentinels against prompts, history and reports.
 
-- Use temporary repos, a fixed clock, fake CLIs and the real sandbox. Train a seeded CPU linear network for a few steps. Verify live loss, validation, reopen, later merge, changed source data and final scoring from the original inputs.
-- Check the nine-to-ten-date transition, December and January boundaries, historical data, missing months, long lookbacks, future rows, unsafe files, final-only symbols and preview isolation. Verify snapshot reuse and synthetic runs.
-- Exercise FIFO order, concurrent tests and merges, replay, archive, Stop during metric updates, restart at phase boundaries and final requests out of creation order. Check sampled charts, keyboard navigation, phone layout and stale responses.
-- Test read-only mounts with sentinels, broken gates, inherited pipe descriptors, streams larger than pipe buffers, caught report errors, malformed results and reduced resource limits. Use no downloads, paid calls, long jobs or real market data.
-
-Leave Automate, rollback, GPU support and checkpoint resume for later. Stage 6 can compare validation scores on matching inputs. Gemini audits the diff and test results before Jason reviews.
+Claude shows Pi usage readings, a real tagged cycle, restart, report, call counts and test results. Demonstrate limits and undo deterministically. Gemini audits before Jason reviews. GPU training stays in Stage 7.
