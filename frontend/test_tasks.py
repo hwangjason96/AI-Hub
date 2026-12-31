@@ -577,6 +577,12 @@ class TaskTests(BarrackPage):
         expect(caption).to_contain_text("Audited by Gemini")
         expect(caption).not_to_contain_text("Gemini wrote")
 
+    def test_minor_commit_keeps_auditor(self):
+        steps = [dict(step="audit", model="gemini", status="completed", round=0, head="a"),
+                 dict(step="minor", model=None, status="completed", round=0, head="b")]
+        self.show("merged", [], steps=steps, automatic=True, audit=dict(head="b", verdict="pass", findings=[]))
+        expect(self.find("#artifacts")).to_contain_text("Audited by Gemini")
+
     def test_approved_and_cancelled_crossings(self):
         self.show("cancelled", [], step="vote", steps=[
             dict(step="compute", round=0, model="claude", status="completed",

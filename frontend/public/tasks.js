@@ -72,8 +72,9 @@ export function stepHistory(steps) {
 }
 
 function auditCaption(report, steps) {
-  const reviewer = steps.findLast(s => s.step === 'audit' && s.status === 'completed' &&
-    s.head === report.head)?.model
+  const audits = steps.filter(s => s.step === 'audit' && s.status === 'completed')
+  const minor = steps.some(s => s.step === 'minor' && s.status === 'completed' && s.head === report.head)
+  const reviewer = (audits.findLast(s => s.head === report.head) ?? (minor && audits.at(-1)))?.model
   return ['Audit', label(report.verdict), 'Findings: ' + report.findings.length,
     reviewer && 'Audited by ' + model[reviewer],
     reviewer === 'claude' && 'Gemini wrote part of this change'].filter(Boolean).join(' · ')

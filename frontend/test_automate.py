@@ -7,6 +7,7 @@ from playwright.sync_api import expect
 
 from test_barrack import BarrackPage, ORIGIN
 import test_runs as training
+import test_tasks
 
 NOW = training.NOW
 LATER = "2026-12-31T10:01:05Z"
@@ -145,6 +146,8 @@ class AutomateTests(BarrackPage):
         training.RunTests.add(self)
         self.on("paused", pauses=[dict(code="weekly_cap", model="gpt", message="Weekly cap reached.",
                                        reset_at=LATER, check_at=LATER)])
+        self.data["usage"]["gpt"]["weekly"]["used_percent"] = 80.8
+        self.data["usage"]["gemini"]["weekly"]["used_percent"] = 79.99
         self.page.clock.install()
         self.show()
         expect(self.state).to_contain_text("GPT · Weekly cap reached.")
@@ -154,7 +157,7 @@ class AutomateTests(BarrackPage):
         self.page.clock.fast_forward(10000)
         expect(self.find("#countdown")).to_contain_text("0:55")
         self.assertEqual(len(self.gets), 1)
-        expect(self.find("#accounts summary")).to_contain_text("Claude 52.12% · GPT 52.12% · Gemini 52.12%")
+        expect(self.find("#accounts summary")).to_contain_text("Claude 52% · GPT 81% · Gemini 79%")
         self.find("#accounts summary").click()
         expect(self.find("#accounts div")).to_contain_text("Resets")
         for selector in ("#archive", "#modify textarea", "#train", "#scoreFinal"):
@@ -176,24 +179,193 @@ class AutomateTests(BarrackPage):
 
         self.page.route(self.url, start)
         self.show()
+        self.page.evaluate("""url => {
+            const parse = Response.prototype.json
+            window.processed = 0
+            Response.prototype.json = async function() {
+                const body = await parse.call(this)
+                if (this.url === url && body.setting) {
+                    if (window.hold) await new Promise(resolve => window.release = resolve)
+                    requestAnimationFrame(() => window.processed++)
+                }
+                return body
+            }
+        }""", self.url)
         self.toggle.click()
+        self.page.wait_for_function("processed === 1")
         expect(self.toggle).to_be_disabled()
         self.on(version=3)
         self.refresh()
+        self.page.wait_for_function("processed === 2")
         expect(self.toggle).to_have_text("Automate · On")
         self.page.route(self.url, lambda r: r.fulfill(json=old), times=1)
-        with self.page.expect_response(self.url):
-            self.refresh()
+        self.refresh()
+        self.page.wait_for_function("processed === 3")
         expect(self.toggle).to_have_text("Automate · On")
-        held = []
-        self.page.route(self.url, lambda r: held.append(r), times=1)
-        with self.page.expect_request(self.url):
-            self.refresh()
+        self.page.evaluate("window.hold = true")
+        self.refresh()
+        self.page.wait_for_function("!!window.release")
         self.circles.last.click()
         expect(self.find("#projectName")).to_have_text("apple")
-        held[0].fulfill(json=self.data)
+        expect(self.find("#autoRead")).to_contain_text("unavailable")
+        self.page.evaluate("release()")
+        self.page.wait_for_function("processed === 4")
         expect(self.toggle).to_be_disabled()
         expect(self.state).to_be_empty()
+
+    def test_lost_setting_and_analysis_replies(self):
+        def drop(route):
+            if route.request.method == "GET":
+                return self.snapshot(route)
+            action = route.request.post_data_json["action"]
+            if action == "on":
+                self.on("paused", actions=["resume", "off"])
+            elif action == "resume":
+                self.on("checking")
+            elif action == "off":
+                self.setting.update(version=4, owner=None, status="off", actions=["on"])
+                self.offer()
+            else:
+                analysis = self.data["session"]["analysis"]
+                if action == "decline":
+                    analysis.update(status="declined", actions=["analyze"])
+                else:
+                    analysis.update(status="queued", actions=[])
+            route.abort()
+
+        self.page.route(self.url + "**", drop)
+        self.show()
+        self.toggle.click()
+        expect(self.find("#resumeAuto")).to_be_enabled()
+        self.find("#resumeAuto").click()
+        expect(self.state).to_contain_text("Checking")
+        self.toggle.click()
+        self.find("#offers [data-action=decline]").click()
+        self.find("#reports > summary").click()
+        self.find("#reports details summary").click()
+        self.find("#reports [data-action=analyze]").click()
+        expect(self.find("#reports > summary")).to_contain_text("Queued")
+        expect(self.toggle).to_be_enabled()
+        expect(self.find("#retryAuto")).to_be_hidden()
+
+    def test_lost_start_superseded_by_other_project(self):
+        self.show()
+        self.page.route(self.url, lambda r: r.abort(), times=1)
+        self.toggle.click()
+        expect(self.find("#retryAuto")).to_be_visible()
+        other = self.projects[1]
+        self.on("checking", owner=dict(self.owner, project_id=other["project_id"], name="apple"), actions=[])
+        self.refresh()
+        expect(self.state).to_contain_text("apple")
+        expect(self.find("#retryAuto")).to_be_hidden()
+        expect(self.find("#archive")).to_be_enabled()
+        expect(self.find("#modify textarea")).to_be_enabled()
+
+    def start_return(self, respond):
+        self.data["versions"]["items"].append(dict(task_id=str(uuid4()), cycle_id=None, tag="merge/test",
+                                                  head=TARGET, kind="merge", merged_at=NOW))
+        self.page.route(self.base + "/return", respond)
+        self.show()
+        self.find("#versions > summary").click()
+        self.find("#versions details summary").click()
+        self.page.on("dialog", lambda d: d.accept())
+        self.find("#versions button").click()
+
+    def test_lost_return_reply(self):
+        def drop(route):
+            self.task.update(task_id=str(uuid4()), type="return", status="merged")
+            route.abort()
+
+        self.start_return(drop)
+        expect(self.find("#currentTask")).to_contain_text("Return · Merged")
+        expect(self.find("#retryAuto")).to_be_hidden()
+        expect(self.toggle).to_be_enabled()
+        expect(self.find("#archive")).to_be_enabled()
+
+    def test_late_return_after_switch(self):
+        self.late_return(replay=False)
+
+    def test_return_replay_after_new_task(self):
+        self.late_return(replay=True)
+
+    def late_return(self, replay):
+        held = []
+        old = dict(self.task, task_id=str(uuid4()), type="return")
+        reads = []
+        self.page.route(ORIGIN + "/api/tasks/" + old["task_id"],
+                        lambda r: (reads.append(r.request.url), r.fulfill(json=old)))
+        url = self.base + "/return"
+        if replay:
+            def retry(route):
+                self.posts.append(route.request.post_data_buffer)
+                if len(self.posts) == 1:
+                    return route.abort()
+                self.assertEqual(*self.posts)
+                held.append(route)
+
+            self.start_return(retry)
+            with self.page.expect_request(url):
+                self.find("#retryAuto").click()
+        else:
+            with self.page.expect_request(url):
+                self.start_return(held.append)
+        self.circles.last.click()
+        expect(self.find("#projectName")).to_have_text("apple")
+        self.task.update(task_id=str(uuid4()), type="modify")
+        if replay:
+            self.show()
+        test_tasks.TaskTests.watch_reply(self, url)
+        held[0].fulfill(json=dict(task_id=old["task_id"], version=1))
+        self.page.wait_for_function("window.processed")
+        if not replay:
+            self.show()
+        expect(self.toggle).to_be_enabled()
+        expect(self.find("#currentTask")).to_contain_text("Modify · Merged")
+        self.assertFalse(reads)
+
+    def test_fast_return_merge_refreshes_main(self):
+        tid = str(uuid4())
+        held = []
+        self.page.route(ORIGIN + "/api/tasks/" + tid, held.append)
+
+        def receipt(route):
+            self.data["versions"]["head"] = "d"*40
+            route.fulfill(json=dict(task_id=tid, version=1))
+
+        with self.page.expect_request(ORIGIN + "/api/tasks/" + tid):
+            self.start_return(receipt)
+        expect(self.find("#versions > p")).to_contain_text("d"*40)
+        self.data["versions"]["head"] = "c"*40
+        held[0].fulfill(json=dict(self.task, task_id=tid, type="return", status="merged"))
+        expect(self.find("#versions > p")).to_contain_text("c"*40)
+
+    def test_manual_merge_refreshes_automation(self):
+        self.task.update(status="running")
+        self.setting.update(actions=[], reason=dict(code="project_busy", message="Unfinished task."))
+        self.show()
+        expect(self.state).to_have_text("Unfinished task.")
+        self.task.update(version=2, status="merged")
+        self.setting.update(actions=["on"], reason=None)
+        self.data["versions"]["head"] = TARGET
+        expect(self.find("#versions > p")).to_contain_text(TARGET)
+        expect(self.toggle).to_be_enabled()
+
+    def test_reserved_run_finishes_between_polls(self):
+        self.page.clock.install()
+        rid = str(uuid4())
+        self.on()
+        cycle = self.cycle(1, run_id=rid)
+        self.show()
+        expect(self.find("#runRead")).to_be_empty()
+        self.data.update(current=dict(cycle, phase="train", outcome=None, finished_at=None))
+        with self.page.expect_response(self.base + "/runs"):
+            self.page.clock.fast_forward(2100)
+        expect(self.state).to_have_text("Training")
+        training.RunTests.add(self, run_id=rid)
+        self.data.update(current=None, cycles=[cycle])
+        self.page.clock.fast_forward(2100)
+        expect(self.find("#cycles > summary")).to_contain_text("Latest: Undone: the score fell from 0.52 to 0.31")
+        expect(self.find("#runState")).to_contain_text("Completed")
 
     def test_cycles_older_pages_task_run_and_phone(self):
         self.page.set_viewport_size(dict(width=390, height=844))
@@ -206,6 +378,7 @@ class AutomateTests(BarrackPage):
         self.page.route(self.url + "?before=" + cursor,
                         lambda r: r.fulfill(json=dict(self.data, cycles=[older], next=None)))
         self.show()
+        expect(self.find("#cycles > summary")).to_have_text("Cycles · Undone: 0.52 → 0.31")
         self.find("#cycles > summary").press("Enter")
         rows = self.find("#cycleList details")
         expect(rows.first).to_contain_text("Undone: the score fell from 0.52 to 0.31")

@@ -27,7 +27,10 @@ function draft() {
 
 export function initBarrack(api) {
   const runs = initRuns(api)
-  const tasks = initTasks(api, runs.resume, (task, busy) => automate.taskChanged(task, busy))
+  const tasks = initTasks(api, () => {
+    runs.resume()
+    automate.resume()
+  }, (task, busy) => automate.taskChanged(task, busy))
   const automate = initAutomate(api, open, tasks, runs, message => {
     reservation = message
     $('#archiveLock').textContent = message ? message + ' Archive is unavailable.' : ''

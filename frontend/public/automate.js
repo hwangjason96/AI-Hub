@@ -40,9 +40,24 @@ export function initAutomate(api, openProject, tasks, runs, archive) {
     archive(message)
   }
 
+  // A read can settle a request even before its POST finishes.
+  function reconcile() {
+    const pending = project?.pending
+    if (!pending) return
+    const { route, body, originalTask } = pending
+    const settled = route === 'return' ? task.task_id !== originalTask :
+      route === 'automation' ? data?.setting.version > body.version :
+      data && !data.sessions.find(s => s.session_id === body.session_id)?.analysis.actions.includes(body.action)
+    if (settled) {
+      project.pending = null
+      project.message = ''
+    }
+  }
+
   function controls() {
+    reconcile()
     const s = data?.setting
-    const locked = blocked || !ready || !!project?.pending || !!project?.receipt
+    const locked = blocked || !ready || !!project?.pending
     const state = !mine() ? 'Off' : s.status === 'paused' ? 'Paused' : s.status === 'stopping' ? 'Stopping' : 'On'
     write('#automate', project ? 'Automate · ' + state : 'Automate')
     toggle.setAttribute('aria-pressed', String(mine()))
@@ -52,13 +67,13 @@ export function initAutomate(api, openProject, tasks, runs, archive) {
     $('#openOwner').hidden = !s?.owner || mine()
     $('#openOwner').disabled = blocked
     $('#olderCycles').disabled = blocked || !!page || !ready
-    $('#retryAuto').hidden = blocked || !project?.pending || project.sending
-    write('#autoNotice', blocked ? '' : project?.sending ? 'Sending…' : project?.message ?? '')
+    $('#retryAuto').hidden = blocked || !project?.pending || project.pending.sending || !!project.pending.receipt
+    write('#autoNotice', blocked ? '' : project?.pending?.sending ? 'Sending…' : project?.message ?? '')
     const occupied = mine() || busy || ['project_busy', 'run_busy'].includes(s?.reason?.code)
     for (const b of document.querySelectorAll('#automation [data-action]'))
       b.disabled = locked || (b.dataset.action === 'return' && occupied)
     reserve(mine() ? 'Automate owns this project.' :
-      returning() || project?.receipt || project?.pending?.route === 'return' ? 'Returning to a version.' :
+      returning() || project?.pending?.route === 'return' ? 'Returning to a version.' :
       project && ((!data && !project.unavailable) || project.starting) ? 'Checking Automate.' :
       project?.pending?.body.action === 'on' ? 'Checking whether Automate is on.' : '')
     if (!s) return
@@ -91,7 +106,7 @@ export function initAutomate(api, openProject, tasks, runs, archive) {
     const waits = dates.map(d => Date.parse(d) - Date.parse(s.server_at)).filter(ms => ms > 0)
     const wait = Math.min(...waits)
     const active = ['running', 'checking', 'stopping'].includes(s.status) ||
-      (s.status === 'waiting' && !waits.length) || returning() || project.receipt ||
+      (s.status === 'waiting' && !waits.length) || returning() || project.pending ||
       data.sessions.some(reporting) || (s.status === 'paused' && ['train', 'baseline', 'undo'].includes(data.current?.phase))
     deadline = performance.now() + wait
     if (waits.length) {
@@ -107,13 +122,16 @@ export function initAutomate(api, openProject, tasks, runs, archive) {
     const cycle = data.current ?? data.cycles[0]
     const prior = previous?.current ?? previous?.cycles[0]
     const id = cycle?.undo_task_id ?? cycle?.task_id
-    if (project.receipt) {
-      tasks.follow(project.receipt.task_id, project.receipt)
+    const receipt = project.pending?.receipt
+    if (receipt) {
+      tasks.follow(receipt.task_id, receipt)
+    } else if (project.pending?.route === 'return' && !project.pending.sending) {
+      tasks.follow(null)
     } else if (id && task.task_id !== id && (data.current || (previous && id !== (prior?.undo_task_id ?? prior?.task_id)))) {
       tasks.follow(id, data.current ? { task_id: id, version: 1 } : null)
     }
     const newRun = previous && cycle?.run_id !== prior?.run_id
-    if (cycle?.run_id && (newRun || (data.current && !runs.has(cycle.run_id))))
+    if (cycle?.run_id && (newRun || ((data.current || previous?.current) && !runs.has(cycle.run_id))))
       runs.follow(cycle.run_id)
   }
 
@@ -176,17 +194,19 @@ export function initAutomate(api, openProject, tasks, runs, archive) {
   }
 
   async function send(route, fields) {
-    if (!visible() || project.sending || (route && project.pending)) return
+    if (!visible() || project.pending?.sending || (route && project.pending)) return
     const state = project
-    state.pending ??= { route, body: { action_id: crypto.randomUUID(), ...fields } }
-    const { route: endpoint, body } = state.pending
-    state.sending = true
+    state.pending ??= { route, originalTask: task.task_id, body: { action_id: crypto.randomUUID(), ...fields } }
+    const pending = state.pending
+    const { route: endpoint, body } = pending
+    pending.sending = true
     controls()
     try {
       const result = await api(path(state.id) + endpoint, AbortSignal.timeout(15000), body)
+      if (state.pending !== pending) return
       if (endpoint === 'return') {
         if (!result.task_id || result.version !== 1) throw new Error()
-        if (project !== state || task.task_id !== result.task_id) state.receipt = result
+        pending.receipt = result
       } else {
         if (result.project_id !== state.id || !result.session_id) throw new Error()
         if (body.session_id && body.session_id !== result.session_id) throw new Error()
@@ -196,27 +216,31 @@ export function initAutomate(api, openProject, tasks, runs, archive) {
           state.starting = body.action === 'on'
         }
       }
-      state.pending = null
+      if (!pending.receipt) state.pending = null
       state.message = ''
     } catch (error) {
+      if (state.pending !== pending) return
       if (error.code) {
         state.pending = null
         state.message = error.message
         if (error.code === 'stale_automation') floor = Math.max(floor, body.version + 1)
       } else state.message = 'Delivery uncertain. Retry sends the original request.'
-    } finally {
-      state.sending = false
-      if (project === state && !blocked) {
-        if (!state.pending) ready = false
-        if (state.pending?.route === 'return') tasks.follow(null)
-        controls()
-        if (state.receipt) tasks.follow(state.receipt.task_id, state.receipt)
-        if (!state.pending) refresh()
-      } else if (!blocked && data && data.setting.version < floor) {
-        ready = false
-        controls()
+    }
+    pending.sending = false
+    if (project === state && !blocked) {
+      if (!state.pending || pending.receipt) ready = false
+      controls()
+      if (state.pending && endpoint === 'return' && !pending.receipt) {
+        tasks.follow(null)
+        schedule()
+      } else {
+        if (pending.receipt) tasks.follow(pending.receipt.task_id, pending.receipt)
         refresh()
       }
+    } else if (!blocked && data && data.setting.version < floor) {
+      ready = false
+      controls()
+      refresh()
     }
   }
 
@@ -240,14 +264,12 @@ export function initAutomate(api, openProject, tasks, runs, archive) {
       task = value
       busy = unfinished
       if (!project) return
-      if (project.receipt?.task_id === task.task_id) project.receipt = null
       controls()
-      if (wasReturning && !returning() && !task.automatic && !mine()) refresh()
+      if (wasReturning && task.status !== 'merged' && !returning() && !task.automatic && !mine()) refresh()
     },
     open(id) {
       project = projects.get(id) ?? { id }
       projects.set(id, project)
-      if (project.receipt?.task_id === task.task_id) project.receipt = null
       history = historyView(api, send, runs, visible)
       controls()
       refresh()

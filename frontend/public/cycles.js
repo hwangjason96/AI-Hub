@@ -49,7 +49,8 @@ function rows(selector, items, key, update) {
 
 function usage(readings) {
   const percent = window => window ? compact(window.used_percent) + '%' : 'unknown'
-  write('#accounts summary', 'Weekly · ' + models.map(m => names[m] + ' ' + percent(readings[m].weekly)).join(' · '))
+  const whole = w => w ? (w.used_percent < 80 ? Math.floor : Math.round)(w.used_percent) + '%' : 'unknown'
+  write('#accounts summary', 'Weekly · ' + models.map(m => names[m] + ' ' + whole(readings[m].weekly)).join(' · '))
   write('#accounts div', lines(['Automate pauses at 80% weekly use, including your own calls.', ...models.map(m => {
     const u = readings[m]
     const show = w => percent(w) + (w?.reset_at ? ' · Resets ' + time(w.reset_at) : '')
@@ -67,13 +68,15 @@ export function phase(cycle, task) {
   }[cycle.phase]
 }
 
-function outcome(c) {
+function outcome(c, short = false) {
   if (!c.outcome) return phase(c)
   const name = label(c.outcome)
+  if (short && (c.validation == null || c.comparison === 'changed')) return name
   if (c.comparison === 'changed') return name + ': inputs changed'
   if (c.validation == null) return name + (c.error ? ': ' + c.error.message : '')
   const before = c.baseline?.validation
   if (before == null) return name + ': ' + compact(c.validation)
+  if (short) return name + ': ' + compact(before) + ' → ' + compact(c.validation)
   if (before === c.validation) return name + ': the score stayed at ' + compact(before)
   const verb = before > c.validation ? 'fell' : 'rose'
   const format = compact(before) === compact(c.validation) ? String : compact
@@ -180,6 +183,9 @@ export function historyView(api, send, runs, visible) {
     write('#cycleNotice', cycles.length || current ? '' : 'No cycles yet.')
     $('#olderCycles').hidden = !next
     if (older) return
+    const phone = matchMedia('(max-width: 480px)').matches
+    write('#cycles > summary', cycles.length ? 'Cycles · ' + (phone ? '' : 'Latest: ') +
+      outcome(cycles[0], phone) : 'Cycles')
     usage(data.usage)
     head = data.versions.head
     write('#versions p', head ? 'Main · ' + head : 'Main is unavailable.')
