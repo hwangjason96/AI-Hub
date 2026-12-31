@@ -8,7 +8,7 @@ import json
 import uuid
 
 TERMINAL = {"merged", "rejected", "discarded", "cancelled", "failed"}
-WAITING_FOR_SLOT = {"not_started", "queued"}
+WAITING_FOR_SLOT = {"not_started", "queued", "paused"}
 CALLS = 11  # before any handoff or vote adds to it
 MAX_ROUNDS = 2
 ACTIONS = ("start", "cancel", "approve", "reject", "fix", "merge", "discard", "wait", "resume")
@@ -17,7 +17,7 @@ COLUMNS = ("task_id", "project_id", "type", "text", "status", "created_at", "upd
 EMPTY = {
     "step": None, "round": 0, "calls": 0, "call_limit": CALLS, "steps": [], "waiting_on": None, "plan": None,
     "critique": None, "base": None, "head": None, "diff": None, "tests": None, "audit": None,
-    "tag": None, "error": None,
+    "tag": None, "error": None, "cycle_id": None, "automatic": False,
 }  # fmt: skip
 
 RECORD = {"crossing": None, "proposal": None, "vote": None}  # added in Stage 4
@@ -47,12 +47,32 @@ CREATE TABLE IF NOT EXISTS payloads (
 """
 
 
+def to_fix(doc: dict) -> list[dict]:
+    """The findings a fix round deals with. Automate leaves minor ones to the next cycle."""
+    findings = (doc["audit"] or {}).get("findings", [])
+    return [f for f in findings if f["severity"] == "blocking" or not doc["automatic"]]
+
+
 def layers_to_fix(doc: dict) -> set[str]:
-    return {f["layer"] for f in (doc["audit"] or {}).get("findings", [])}
+    return {f["layer"] for f in to_fix(doc)}
+
+
+def decision(doc: dict) -> str | None:
+    """What Automate answers at a gate."""
+    if doc["status"] == "awaiting_approval":
+        return "approve"
+    if doc["status"] != "awaiting_review":
+        return None
+    actions = allowed(doc)
+    return "fix" if "fix" in actions else "merge" if "merge" in actions else "discard"
 
 
 def allowed(doc: dict) -> list[str]:
     status = doc["status"]
+    if doc["type"] == "return":  # running it moves Git only
+        return ["cancel"] if status == "queued" and not doc["base"] else []
+    if status == "paused":
+        return ["resume", "cancel"]
     if status == "not_started":
         return ["start", "cancel"]
     if status == "queued":
@@ -118,10 +138,45 @@ class Tasks:
     def holder(self) -> dict | None:
         """The task that has the single Barrack slot."""
         marks = ",".join(f"'{s}'" for s in sorted(TERMINAL | WAITING_FOR_SLOT))
-        return self._find(f"status NOT IN ({marks}) ORDER BY created_at, task_id")
+        return self._find(
+            f"status NOT IN ({marks}) AND type != 'return' ORDER BY created_at, task_id"
+        )
 
     def next_queued(self) -> dict | None:
-        return self._find("status = 'queued' ORDER BY created_at, task_id")
+        return self._find(
+            "status = 'queued' AND type != 'return' ORDER BY created_at, task_id"
+        )
+
+    def next_quick(self) -> dict | None:
+        """Work without models, which goes ahead of a task that waits for you."""
+        return self._find(
+            "status = 'cancelling' OR (type = 'return' AND status IN ('queued', 'running'))"
+            " ORDER BY created_at, task_id"
+        )
+
+    def returning(self, project_id: str) -> bool:
+        return self._find(
+            "project_id = ? AND type = 'return' AND status IN ('queued', 'running', 'cancelling')",
+            project_id,
+        ) is not None  # fmt: skip
+
+    def merges(self, project_id: str) -> list[dict]:
+        """Every merged version, the newest first."""
+        docs = [self._doc(row) for row in self.db.execute(
+            "SELECT * FROM tasks WHERE project_id = ? AND status = 'merged'", (project_id,))]  # fmt: skip
+        return sorted(sorted(docs, key=lambda d: d["task_id"]), key=lambda d: d["updated_at"],
+                      reverse=True)  # fmt: skip
+
+    def calls(self, task_id: str) -> dict[str, int]:
+        """Charged model calls of a task, per model."""
+        found = {}
+        for row in self.db.execute(
+            "SELECT data FROM task_log WHERE task_id = ? AND kind = 'call'", (task_id,)
+        ):
+            data = json.loads(row["data"])
+            if data.get("charged", True):
+                found[data["model"]] = found.get(data["model"], 0) + 1
+        return found
 
     def busy(self, project_id: str) -> bool:
         marks = ",".join(f"'{s}'" for s in sorted(TERMINAL))
@@ -131,7 +186,7 @@ class Tasks:
     def public(doc: dict) -> dict:
         shown = {k: v for k, v in doc.items() if not k.startswith("_")}
         shown["steps"] = [RECORD | s for s in doc["steps"]]
-        return shown | {"actions": allowed(doc)}
+        return shown | {"actions": [] if doc["automatic"] else allowed(doc)}
 
     def payload(self, task_id: str, name: str) -> str | None:
         row = self.db.execute(
@@ -153,14 +208,15 @@ class Tasks:
                     "INSERT OR REPLACE INTO payloads VALUES (?, ?, ?)", (task_id, name, text)
                 )
 
-    def add(self, project_id: str, kind: str, text: str, now: str, task_id=None) -> dict:
+    def add(self, project_id: str, kind: str, text: str, now: str, task_id=None, **more) -> dict:
         task_id = task_id or str(uuid.uuid4())
         self.db.execute(
             "INSERT INTO tasks (task_id, project_id, type, text, status, created_at, updated_at)"
             " VALUES (?, ?, ?, ?, 'queued', ?, ?)",
             (task_id, project_id, kind, text, now, now),
         )
-        self._write(doc := self.load(task_id) | {"waiting_on": self._slot()})
+        waiting_on = None if kind == "return" else self._slot()
+        self._write(doc := self.load(task_id) | {"waiting_on": waiting_on} | more)
         return doc
 
     def _write(self, doc: dict):
@@ -185,7 +241,9 @@ class Tasks:
         doc["updated_at"] = now
         self._write(doc)
         slot = self._slot()
-        rows = self.db.execute("SELECT * FROM tasks WHERE status = 'queued'").fetchall()
+        rows = self.db.execute(
+            "SELECT * FROM tasks WHERE status = 'queued' AND type != 'return'"
+        ).fetchall()
         for other in map(self._doc, rows):
             if other["waiting_on"] != slot:
                 other["waiting_on"] = slot
@@ -196,6 +254,7 @@ class Tasks:
         if doc["status"] != "queued" and doc["waiting_on"]:
             doc["waiting_on"] = None
             self._write(doc)
+        self.store.changed()
 
     def note(self, task_id: str, now: str, kind: str, **data):
         self.db.execute(

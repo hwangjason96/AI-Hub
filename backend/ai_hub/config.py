@@ -25,6 +25,7 @@ class Config:
     test_timeout: float = 120  # seconds for all tests of a project
     train_timeout: float = 90 * 60  # seconds for one training
     score_timeout: float = 15 * 60  # seconds for one scoring
+    check_timeout: float = 5 * 60  # seconds until training must report its first loss
     test_venv: Path | None = None  # what project tests can import
     python: str = platform.python_version()
     retry_delay: float = 2

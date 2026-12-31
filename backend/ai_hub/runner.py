@@ -15,12 +15,15 @@ from pathlib import Path
 
 from .config import MODELS, Config
 from .agents import SYSTEM
-from .providers import PROVIDERS, Codex, Outcome, Role, chat_role, message, utc
+from . import usage
+from .providers import PROVIDERS, Codex, Outcome, Role, chat_role, json_lines, message
 from .sandbox import wrap
 from .store import Store
+from .usage import utc
 
 log = logging.getLogger("ai_hub")
 CATALOGUE_MAX_AGE = 24 * 3600
+PROBE = "Reply with OK and nothing else."
 
 
 def joined(prompts: list[str]) -> str:
@@ -168,7 +171,41 @@ class Runner:
         cwd.mkdir(parents=True, exist_ok=True)
         args = provider.args(session_id, self.config.models.get(model), chat_role(model))
         out, err = await self._exec(self.command(cwd, model, state, args), prompt)
-        return provider.parse(out, err)
+        outcome = provider.parse(out, err)
+        self._note(model, out, outcome)
+        return outcome
+
+    def _note(self, model: str, out: str, outcome: Outcome):
+        """Every Claude call tells how much of the account's limits is used."""
+        if model != "claude":
+            return
+        found = usage.claude(json_lines(out))
+        if not found and outcome.code in ("limit_reached", "sign_in_required"):
+            found = usage.reading(None, None, outcome.code)
+        if found:
+            self.store.save_usage(model, found)
+
+    async def refresh(self, model: str):
+        """Save a new reading for GPT or Gemini. Makes no model call."""
+        if not all(login.exists() for login in PROVIDERS[model].logins(self.config.home)):
+            found = usage.reading(None, None, "sign_in_required")
+        else:
+            try:
+                raw = await self._raw_usage(model)
+                found = usage.agy(raw) if model == "gemini" else usage.codex(raw)
+            except Exception as error:
+                log.warning("%s: no usage reading (%s)", model, type(error).__name__)
+                found = usage.reading(None, None)
+        self.store.save_usage(model, found)
+
+    async def probe(self) -> Outcome:
+        """Claude tells its usage only with a call, so make the smallest one."""
+        before = self.store.usage()["claude"]["observed_at"]
+        outcome = await self._agent("claude", "probe", "Reply with OK.", PROBE, chosen="haiku")
+        if self.store.usage()["claude"]["observed_at"] == before:
+            known = outcome.code if outcome.code in ("limit_reached", "sign_in_required") else None
+            self.store.save_usage("claude", usage.reading(None, None, known))
+        return outcome
 
     async def agent(self, model: str, step: str, prompt: str, system: str = "") -> Outcome:
         """One Barrack call: no chat, no memory, no files, and no retry."""
@@ -190,7 +227,9 @@ class Runner:
         except (OSError, TimeoutError):
             return False
 
-    async def _agent(self, model: str, step: str, prompt: str, system: str) -> Outcome:
+    async def _agent(
+        self, model: str, step: str, prompt: str, system: str, chosen: str | None = None
+    ) -> Outcome:
         provider = PROVIDERS[model]
         role = Role(system or SYSTEM[step], search=step == "critique")
         with self._scratch() as (state, cwd):  # if this fails, the hub has a problem
@@ -200,12 +239,13 @@ class Runner:
                 async with asyncio.timeout(self.config.task_timeout):
                     if model == "gpt":
                         await self._refresh_catalogue()
-                    args = provider.args(None, self.config.models.get(model), role)
+                    args = provider.args(None, chosen or self.config.models.get(model), role)
                     out, err = await self._exec(
                         self.command(cwd, model, state, args, role), prompt
                     )
                 outcome = provider.parse(out, err)
                 outcome.worked, outcome.refused = provider.began(out)
+                self._note(model, out, outcome)
             except TimeoutError:
                 return Outcome(code="timeout", worked=True)
             except Exception as error:
@@ -269,18 +309,22 @@ class Runner:
     async def usage(self, model: str) -> tuple[bool, str | None]:
         """Whether a limit is known to be used up, and when it resets. Makes no model call."""
         try:
-            with self._scratch() as (state, cwd):
-                async with asyncio.timeout(20):
-                    if model == "gemini":
-                        command = self.command(cwd, model, state, ["usage", "--json"])
-                        out, _ = await self._exec(command)
-                        return agy_limit(json.loads(out))
-                    if model == "gpt":
-                        command = self.command(cwd, model, state, ["app-server"])
-                        return codex_limit(await self._codex_limits(command))
+            if model == "gemini":
+                return agy_limit(await self._raw_usage(model))
+            if model == "gpt":
+                return codex_limit(await self._raw_usage(model))
         except Exception as error:
             log.warning("%s: no reset time (%s)", model, type(error).__name__)
         return False, None
+
+    async def _raw_usage(self, model: str) -> dict:
+        """What GPT's or Gemini's CLI reports about its limits."""
+        with self._scratch() as (state, cwd):
+            async with asyncio.timeout(20):
+                if model == "gpt":
+                    return await self._codex_limits(self.command(cwd, model, state, ["app-server"]))
+                command = self.command(cwd, model, state, ["usage", "--json"])
+                return json.loads((await self._exec(command))[0])
 
     async def _codex_limits(self, command: list[str]) -> dict:
         process = await asyncio.create_subprocess_exec(

@@ -18,13 +18,13 @@ from pathlib import Path
 
 from . import agents
 from .config import Config
-from .datasets import PARTS, DataError, Datasets
+from .datasets import PARTS, DataError, Datasets, comparison
 from .gitwork import Changed, Git, RepoError, TooLarge, Unsafe
 from .repos import folder, rename_new
 from .runs import STOPPABLE, TERMINAL, actions, job
 from .store import Rejected, Store, now
 from .testbox import SandboxError
-from .trainbox import MAX_WEIGHTS, Result, TrainBox
+from .trainbox import MAX_WEIGHTS, CheckBox, Result, TrainBox
 
 log = logging.getLogger("ai_hub")
 
@@ -48,6 +48,13 @@ MESSAGES = {
     "scoring_failed": "The project's scoring code failed.",
     "internal_error": "The hub had a problem with this run.",
 }
+
+
+# What the project itself did wrong. Everything else is trouble with the hub or the data.
+PROJECT_FAULTS = {
+    "timeout", "resource_limit", "invalid_metrics", "invalid_weights", "invalid_score",
+    "training_failed", "scoring_failed",
+}  # fmt: skip
 
 
 class Failed(Exception):
@@ -117,6 +124,9 @@ class Training:
         self.git = git
         self.datasets = datasets
         self.box = TrainBox(config)
+        self.check_box = CheckBox(config)
+        self.lock = asyncio.Lock()  # one sandbox of this size at a time, jobs and checks together
+        self.swept = asyncio.Event()  # old jobs are gone
         self.weights = config.data / "weights"
         self.weights.mkdir(mode=0o700, exist_ok=True)
         self.enabled = True  # off in tests that look at other things
@@ -174,29 +184,123 @@ class Training:
             "runs": [self.runs.summary(doc) for doc in docs], "next": following,
         }  # fmt: skip
 
-    async def train(self, project_id: str, run_id: str) -> tuple[dict, bool]:
+    async def train(
+        self, project_id: str, run_id: str, cycle_id: str | None = None, wanted: str | None = None
+    ) -> tuple[dict, bool]:
+        """Automate gives its cycle and the only commit it wants trained."""
         receipt = {"run_id": run_id, "version": 1}
         async with self.git.locks[project_id]:
-            if self._known(project_id, run_id):
+            if self._known(project_id, run_id, cycle_id):
                 return receipt, False
             head, config = await self._source(project_id)
-            if self._known(project_id, run_id):  # the project may have changed meanwhile
+            if wanted and head != wanted:
+                raise Rejected("repo_changed")
+            tree = await self._tree(project_id, head)
+            if self._known(project_id, run_id, cycle_id):  # the project may have changed meanwhile
                 return receipt, False
-            row = self.store.project_row(project_id)
-            score = {k: row[k] for k in ("metric", "direction", "margin")}
-            self.runs.add(run_id, project_id, now(), head, config, score)
+            score = self.score_of(project_id)
+            self.runs.add(run_id, project_id, now(), head, config, score, tree, cycle_id)
         self.wake()
         return receipt, True
 
-    def _known(self, project_id: str, run_id: str) -> bool:
+    def score_of(self, project_id: str) -> dict:
+        row = self.store.project_row(project_id)
+        return {k: row[k] for k in ("metric", "direction", "margin")}
+
+    async def _tree(self, project_id: str, head: str) -> str:
+        try:
+            return await asyncio.to_thread(self.git.tree_id, self._project(project_id), head)
+        except Changed:
+            raise Rejected("repo_changed") from None
+        except RepoError:
+            raise Rejected("repo_error") from None
+
+    def _known(self, project_id: str, run_id: str, cycle_id: str | None = None) -> bool:
         if known := self.runs.load(run_id):
             if known["project_id"] != project_id:
                 raise Rejected("run_id_conflict")
             return True
         self.store.require_active(project_id)
+        self.not_reserved(project_id, cycle_id)
         if self.runs.active(project_id):
             raise Rejected("run_busy")
         return False
+
+    def not_reserved(self, project_id: str, cycle_id: str | None = None):
+        if self.store.tasks.returning(project_id):
+            raise Rejected("project_busy")
+        if not cycle_id and self.store.cycles.owner() == project_id:
+            raise Rejected("automation_busy")
+
+    # What Automate asks for
+
+    async def today(self, project_id: str) -> dict:
+        """The commit that would be trained now and what its score would depend on."""
+        async with self.git.locks[project_id]:
+            head, config = await self._source(project_id)
+            tree = await self._tree(project_id, head)
+        return {"head": head, "tree": tree, "score": self.score_of(project_id),
+                "comparison": await self._comparable(project_id, config)}  # fmt: skip
+
+    async def _comparable(self, project_id: str, config: dict) -> str:
+        if config["data"] == "synthetic":
+            return f"seed {config['settings']['seed']}"
+        return await self.datasets.comparison(project_id)
+
+    async def identity(self, run: dict) -> tuple[str | None, str | None]:
+        """The tree and the comparison hash of a run. Works them out for runs of Stage 5."""
+        tree, compared = run.get("_tree"), run.get("_comparison")
+        if tree and compared:
+            return tree, compared
+        try:
+            tree = tree or await self._tree(run["project_id"], run["head"])
+            if run["split"]:
+                frozen = await self._thread(self.datasets.verify, run["data_id"], run["split"])
+                compared = await self._thread(comparison, frozen, run["split"])
+            else:
+                compared = f"seed {run['config']['settings']['seed']}"
+        except (Rejected, DataError):
+            return None, None
+        doc = self.runs.load(run["run_id"])
+        doc.update(_tree=tree, _comparison=compared)
+        self.runs.save(doc, now(), visible=False)
+        return tree, compared
+
+    async def check(self, project_id: str, source: Path, before: dict) -> dict | None:
+        """Whether this version could be trained. None, or the failure as a tests result."""
+
+        def failed(code: str, text: str, output: str = "") -> dict:
+            return {"status": "failed", "exit_code": None, "reason": code, "truncated": False,
+                    "output": f"Training check: {text}\n\n{output}".strip()}  # fmt: skip
+
+        size = sum(p.stat().st_size for p in source.rglob("*") if p.is_file())
+        if size > MAX_SOURCE:
+            return failed("resource_limit", "The project's files are over 16 MiB together.")
+        if not all((source / name).is_file() for name in FILES):
+            return failed("training_failed", "train.py or training.json is missing.")
+        try:
+            config = read_config((source / "training.json").read_bytes())
+        except ValueError:
+            return failed("training_failed", "training.json does not follow the training contract.")
+        if (config["data"], config["settings"]["seed"]) != (before["data"], before["settings"]["seed"]):
+            return failed("training_failed", "This change may not touch data or seed in training.json.")
+        await self.swept.wait()
+        result = Result()
+        with tempfile.TemporaryDirectory(
+            dir=self.config.data, prefix="scratch-", ignore_cleanup_errors=True
+        ) as folder:
+            data = {}
+            if config["data"] == "dated_csv":
+                data = {PARTS[0]: await self.datasets.training_part(project_id, Path(folder))}
+            async with self.lock:
+                staging = Path(folder, "weights")
+                await self.check_box.check(source, data, config["settings"], staging, result)
+        if not result.code:
+            return None
+        text = MESSAGES[result.code]
+        if result.code == "timeout":
+            text = "Training did not report a first loss within 5 minutes."
+        return failed(result.code, text, result.output or "") | {"truncated": result.truncated}
 
     def _find(self, run_id: str) -> dict:
         doc = self.runs.load(run_id)
@@ -222,6 +326,7 @@ class Training:
         doc = self._find(run_id)
         if doc["version"] != version:
             raise Rejected("stale_run")
+        self.not_reserved(doc["project_id"])
         if self.runs.active(doc["project_id"]):
             raise Rejected("run_busy")
         if "final" not in actions(doc):
@@ -275,9 +380,11 @@ class Training:
             wait = None
             try:
                 if not tidy:  # nothing runs before old jobs are seen to be gone
-                    await asyncio.to_thread(self.box.sweep)
+                    for box in (self.box, self.check_box):
+                        await asyncio.to_thread(box.sweep)
                     await asyncio.to_thread(self._tidy, self.runs.data_ids(), self.runs.publishing())
                     tidy = True
+                    self.swept.set()
                 if found := self.runs.next_job():
                     await self._run(found)
                     continue
@@ -388,12 +495,16 @@ class Training:
     async def _do_preparing(self, run_id: str):
         doc = self._fresh(run_id)
         split = data_id = None
+        compared = f"seed {doc['config']['settings']['seed']}"
         with self._scratch() as scratch:
             await self._export(doc, scratch)
             if doc["config"]["data"] == "dated_csv":
                 split, data_id = await self.datasets.capture(doc["project_id"], scratch)
+                compared = await self._thread(
+                    comparison, self.datasets.snapshots / data_id, split
+                )
         doc = self._fresh(run_id)
-        doc.update(status="training", split=split, data_id=data_id)
+        doc.update(status="training", split=split, data_id=data_id, _comparison=compared)
         self.runs.save(doc, now())
 
     async def _export(self, doc: dict, scratch: Path) -> Path:
@@ -438,11 +549,12 @@ class Training:
             self.runs.save(doc, now())
             result, self.points = Result(), []
             try:
-                await self.box.train(
-                    source, data, doc["config"]["settings"], self._staging(run_id), result,
-                    lambda step, loss: self.points.append((step, loss)),
-                    lambda: self._flush(run_id),
-                )  # fmt: skip
+                async with self.lock:
+                    await self.box.train(
+                        source, data, doc["config"]["settings"], self._staging(run_id), result,
+                        lambda step, loss: self.points.append((step, loss)),
+                        lambda: self._flush(run_id),
+                    )  # fmt: skip
             finally:
                 self._flush(run_id, result)
         self._fresh(run_id)
@@ -524,7 +636,8 @@ class Training:
             data = await self._data(doc, parts)
             eval_start = doc["split"] and doc["split"][start]
             settings = doc["config"]["settings"]
-            await self.box.score(source, data, settings, eval_start, weights, result)
+            async with self.lock:
+                await self.box.score(source, data, settings, eval_start, weights, result)
         if result.code:
             raise Failed(result.code)
         return result.score

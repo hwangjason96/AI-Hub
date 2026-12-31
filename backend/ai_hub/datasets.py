@@ -16,6 +16,7 @@ import stat
 import tempfile
 import threading
 from collections import defaultdict
+from contextlib import contextmanager
 from datetime import UTC, date, datetime
 from pathlib import Path
 
@@ -145,7 +146,7 @@ def rows(path: Path, name: str, stopping: threading.Event):
             raise bad("this is not standard CSV.") from None
 
 
-def digest(root: Path, split: dict) -> str:
+def digest(root: Path, split: dict, parts: tuple[str, ...] = PARTS) -> str:
     """One hash over the split and every file, each part framed by its length."""
     total = hashlib.sha256()
 
@@ -155,7 +156,7 @@ def digest(root: Path, split: dict) -> str:
     text = json.dumps(split, sort_keys=True).encode()
     frame(len(text))
     total.update(text)
-    for part in PARTS:
+    for part in parts:
         for name in sorted(os.listdir(root / part)):
             path = f"{part}/{name}".encode()
             frame(len(path))
@@ -167,6 +168,11 @@ def digest(root: Path, split: dict) -> str:
                 while chunk := content.read(CHUNK):
                     total.update(chunk)
     return total.hexdigest()
+
+
+def comparison(root: Path, split: dict) -> str:
+    """One hash over what a validation score depends on. It says nothing about the final month."""
+    return digest(root, {"validation_start": split["validation_start"]}, PARTS[:2])
 
 
 class Datasets:
@@ -196,15 +202,32 @@ class Datasets:
     async def preview(self, project_id: str) -> dict:
         """What models may know about the data: training rows only. Never fails a task."""
         try:
-            with tempfile.TemporaryDirectory(
-                dir=self.data, prefix="preview-", ignore_cleanup_errors=True
-            ) as scratch:
-                return await in_thread(self._preview, project_id, Path(scratch))
+            with self._private() as scratch:
+                return await in_thread(self._preview, project_id, scratch)
         except DataError as problem:
             state = "has no usable data yet" if problem.code == "data_missing" else "cannot be read"
         except OSError:
             state = "cannot be read"
         return {"notice": f"The project's data folder {state}."}
+
+    async def comparison(self, project_id: str) -> str:
+        """The comparison hash of the data as it is now."""
+        with self._private() as scratch:
+            split, parts = await in_thread(self._split, project_id, scratch)
+            return await asyncio.to_thread(comparison, parts, split)
+
+    async def training_part(self, project_id: str, scratch: Path) -> Path:
+        _, parts = await in_thread(self._split, project_id, scratch)
+        for part in PARTS[1:]:
+            shutil.rmtree(parts / part)
+        return parts / PARTS[0]
+
+    @contextmanager
+    def _private(self):
+        with tempfile.TemporaryDirectory(
+            dir=self.data, prefix="preview-", ignore_cleanup_errors=True
+        ) as scratch:
+            yield Path(scratch)
 
     def verify(self, data_id: str, split: dict) -> Path:
         path = self.snapshots / data_id

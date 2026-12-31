@@ -178,7 +178,8 @@ class FlowTest(TaskCase):
         self.assertEqual(set(doc), {
             "task_id", "project_id", "type", "text", "created_at", "updated_at", "version",
             "status", "step", "round", "calls", "call_limit", "steps", "waiting_on", "actions", "plan",
-            "critique", "base", "head", "diff", "tests", "audit", "tag", "error"})  # fmt: skip
+            "critique", "base", "head", "diff", "tests", "audit", "tag", "error",
+            "cycle_id", "automatic"})  # fmt: skip
         self.assertEqual([(m, s) for m, s, _ in self.asked[:5]], [
             ("gpt", "plan"), ("gemini", "critique"), ("claude", "compute"), ("gpt", "visual"),
             ("gemini", "audit")])  # fmt: skip

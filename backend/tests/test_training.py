@@ -189,7 +189,7 @@ class RealRunTest(TrainingCase):
             "run_id", "project_id", "version", "created_at", "updated_at", "started_at",
             "finished_at", "status", "head", "config", "score", "device", "split", "data_id",
             "attempt", "metrics", "metrics_count", "output", "truncated", "weights", "validation",
-            "final", "prior_finals", "error", "actions"})  # fmt: skip
+            "final", "prior_finals", "error", "actions", "cycle_id"})  # fmt: skip
 
         # Neither a later merge, nor new data, nor a restart changes what the run is scored on.
         self.commit(code="def score(*_): return -1\n")
@@ -652,7 +652,7 @@ class RequestTest(TrainingCase):
         self.assertEqual(listed["active"]["actions"], ["stop"])
         self.assertEqual(set(listed["active"]), {
             "run_id", "project_id", "version", "created_at", "head", "status", "validation",
-            "final", "actions"})  # fmt: skip
+            "final", "actions", "cycle_id"})  # fmt: skip
 
     async def test_what_cannot_be_trained(self):
         project = await self.made()

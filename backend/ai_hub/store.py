@@ -7,8 +7,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from .config import MODELS
+from .cycles import Cycles
 from .runs import Runs
 from .tasks import Tasks
+from .usage import UNKNOWN
 
 MAX_TURNS = 100
 
@@ -49,6 +51,8 @@ CREATE TABLE IF NOT EXISTS projects (
     status TEXT NOT NULL CHECK (status IN ('pending', 'ready')),
     archived INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL);
+-- The last reading of each account's limits.
+CREATE TABLE IF NOT EXISTS usage (model TEXT PRIMARY KEY, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS tasks (
     task_id TEXT PRIMARY KEY,
     project_id TEXT NOT NULL REFERENCES projects,
@@ -81,8 +85,10 @@ class Store:
         self.db.executescript(SCHEMA)
         if "created" not in {r[1] for r in self.db.execute("PRAGMA table_info(projects)")}:
             self.db.execute("ALTER TABLE projects ADD COLUMN created TEXT")
+        self.changed = lambda: None  # called after a task or run was saved
         self.tasks = Tasks(self)
         self.runs = Runs(self)
+        self.cycles = Cycles(self)
 
     def close(self):
         self.db.close()
@@ -90,6 +96,20 @@ class Store:
     def _begin(self):
         # `with self.db` commits or rolls back; this takes the write lock first.
         self.db.execute("BEGIN IMMEDIATE")
+
+    def usage(self) -> dict:
+        found = {r["model"]: json.loads(r["data"]) for r in self.db.execute("SELECT * FROM usage")}
+        return {model: found.get(model, UNKNOWN) for model in MODELS}
+
+    def save_usage(self, model: str, reading: dict):
+        """An unusable reading keeps the last good figures and their time, but not their status."""
+        if not reading["weekly"]:
+            keep = {k: self.usage()[model][k] for k in ("observed_at", "weekly", "five_hour")}
+            if reading["status"] != "unknown":
+                keep["observed_at"] = reading["observed_at"]
+            reading = reading | keep
+        self.db.execute("INSERT OR REPLACE INTO usage VALUES (?, ?)", (model, json.dumps(reading)))
+        self.changed()
 
     def accept(self, turn_id: str, chat_id: str | None, prompt: str) -> tuple[str, bool]:
         """Record a turn. Returns (chat_id, is_new)."""
@@ -338,7 +358,9 @@ class Store:
 
     def archive_project(self, project_id: str):
         if self.is_active(project_id) and (
-            self.tasks.busy(project_id) or self.runs.active(project_id)
+            self.tasks.busy(project_id)
+            or self.runs.active(project_id)
+            or self.cycles.owner() == project_id
         ):
             raise Rejected("project_busy")
         changed = self.db.execute(

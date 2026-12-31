@@ -141,7 +141,7 @@ class TestBox:
         if not (self.config.test_venv / "bin/python").exists():
             raise SandboxError("no test environment")
         unit = f"{self.prefix}{uuid.uuid4().hex}.scope"
-        process = group = None
+        process, group, released = None, None, False
         report, write = os.pipe()
         try:
             gate, release = os.pipe()
@@ -158,6 +158,9 @@ class TestBox:
                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
                     start_new_session=True,
                 )  # fmt: skip
+            except asyncio.CancelledError:
+                await uninterrupted(self._forget(unit))
+                raise
             finally:
                 os.close(write)
                 os.close(gate)
@@ -166,20 +169,38 @@ class TestBox:
                 group = await self._group(process, unit)
                 await self._ready(process, group, report)
                 os.write(release, b"g")
+                released = True
                 stopped = await self._watch(process, group)
             finally:
-                output, truncated = await uninterrupted(self._end(process, group, reading))
+                unused = None if released else unit
+                output, truncated = await uninterrupted(self._end(process, group, reading, unused))
             return self._result(process.returncode, stopped, self._read(report), output, truncated)
         finally:
             os.close(report)
             os.close(release)
 
-    async def _end(self, process, group: Path | None, reading) -> tuple[bytes, bool]:
+    async def _end(self, process, group: Path | None, reading, unused) -> tuple[bytes, bool]:
         self._kill(process, group)
         await process.wait()
         output = await reading
         await self._gone(group)
+        if unused:
+            await self._forget(unused)
         return output
+
+    async def _forget(self, unit: str):
+        """A job killed while systemd was registering it can leave an empty scope behind."""
+
+        def stop():
+            subprocess.run(
+                ["systemctl", "--user", "stop", unit], env=user_bus(),
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20,
+            )  # fmt: skip
+
+        try:
+            await asyncio.to_thread(stop)
+        except (OSError, subprocess.SubprocessError):
+            pass  # the sweep at the next start removes it
 
     async def _collect(self, stream) -> tuple[bytes, bool]:
         kept, truncated = bytearray(), False

@@ -12,7 +12,7 @@ from unittest.mock import patch
 from ai_hub import testbox, trainbox
 from ai_hub.config import Config
 from ai_hub.testbox import SandboxError, user_bus
-from ai_hub.trainbox import Result, TrainBox
+from ai_hub.trainbox import CheckBox, Result, TrainBox
 
 from .test_testbox import VENV
 
@@ -348,6 +348,23 @@ class GateTest(TrainBoxCase):
                     self.assertTrue(ended or number == 0)
                     self.assertEqual(pipes(), before)
                     self.assertFalse([t for t in threading.enumerate() if "_copy" in str(t)])
+
+    async def test_the_check_ends_at_the_first_loss(self):
+        self.config.check_timeout = 2
+        for body, code in (
+            ("report(1, 1.0)\nimport time; time.sleep(60)", None),
+            ("report(1, float('nan'))", "invalid_metrics"),
+            ("print('why'); raise ValueError", "training_failed"),
+            ("import time; time.sleep(60)", "timeout"),
+        ):  # fmt: skip
+            with self.subTest(code=code):
+                self.write(body)
+                box, result = CheckBox(self.config), Result()
+                self.assertNotEqual(box.prefix, self.box.prefix)
+                began = time.monotonic()
+                await box.check(self.source, {"train": self.data["train"]}, {}, self.staging, result)
+                self.assertEqual(result.code, code, result.output)
+                self.assertLess(time.monotonic() - began, 15)
 
     async def test_the_output_of_a_broken_sandbox_is_not_shown(self):
         self.write()

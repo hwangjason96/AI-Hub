@@ -17,8 +17,11 @@ EMPTY = {
     "started_at": None, "finished_at": None, "config": None, "score": None, "device": "cpu",
     "split": None, "data_id": None, "attempt": 0, "metrics_count": 0, "output": None,
     "truncated": False, "weights": None, "validation": None, "final": None, "error": None,
+    "cycle_id": None,
 }  # fmt: skip
-SUMMARY = ("run_id", "project_id", "version", "created_at", "head", "status", "validation", "final")
+SUMMARY = (
+    "run_id", "project_id", "version", "created_at", "head", "status", "validation", "final", "cycle_id",
+)  # fmt: skip
 
 TABLES = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -169,8 +172,11 @@ class Runs:
 
     # Whole transactions
 
-    def add(self, run_id: str, project_id: str, at: str, head: str, config: dict, score: dict):
-        doc = {"config": config, "score": score}
+    def add(
+        self, run_id: str, project_id: str, at: str, head: str, config: dict, score: dict,
+        tree: str | None = None, cycle_id: str | None = None,
+    ):  # fmt: skip
+        doc = {"config": config, "score": score, "cycle_id": cycle_id, "_tree": tree}
         with self.db:
             self.store._begin()
             self.db.execute(
@@ -178,6 +184,19 @@ class Runs:
                 " head, data) VALUES (?, ?, ?, ?, 1, 'queued', ?, ?)",
                 (run_id, project_id, at, at, head, json.dumps(doc)),
             )
+        self.store.changed()
+
+    def scored(self, project_id: str) -> list[dict]:
+        """Runs with a validation score, the latest first."""
+        docs = map(self._doc, self.db.execute(
+            "SELECT * FROM runs WHERE project_id = ? AND status = 'completed'", (project_id,)))  # fmt: skip
+        return sorted(docs, key=lambda d: (d["finished_at"], d["run_id"]), reverse=True)
+
+    def first_busy(self) -> dict | None:
+        row = self.db.execute(
+            f"SELECT * FROM runs WHERE {BUSY} ORDER BY status = 'queued', created_at, run_id"
+        ).fetchone()
+        return self._doc(row) if row else None
 
     def save(self, doc: dict, at: str, visible=True, points=(), action=None, accepted_final=False):
         """Save a run, with new loss points or the request that changed it."""
@@ -212,3 +231,4 @@ class Runs:
                     " AND run_id != ? AND final_start = ? AND final_end = ?",
                     (at, doc["project_id"], doc["run_id"], split["final_start"], split["end"]),
                 )
+        self.store.changed()

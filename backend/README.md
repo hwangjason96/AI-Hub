@@ -53,6 +53,9 @@ The tests use a fake CLI inside the real sandbox, so they cost no tokens. Projec
 | `runs.py` | Training runs, loss points and sampling in SQLite |
 | `datasets.py` | Checks, splits and freezes a project's CSV files, and previews training rows |
 | `trainbox.py`, `run_training.py` | Runs `train()` and `score()` in a sandbox and takes out the loss and weights |
+| `automate.py` | Automate: the hourly coordinator, comparison, undo, pauses, Off and the report |
+| `cycles.py` | Automate's setting, sessions and cycles in SQLite |
+| `usage.py` | What the three services say about their limits, in one form |
 | `testbox.py`, `run_tests.py` | Runs a project's tests in a sandbox. Project code waits at a gate until the limits are seen to work |
 | `providers.py` | Each CLI's flags, output format and error wording |
 | `sandbox.py` | The bubblewrap command line |
@@ -134,3 +137,23 @@ grep -H . ~/networks/*/.git/ai-hub-project-id
   the first two training rows of each file. It cannot see whether a column already contains
   knowledge of the future, so leave such columns out.
 - **Train** always validates. The final month is used only when you ask for it.
+
+**Automate** runs nothing itself. Every hour its coordinator adds an ordinary task and, after the merge,
+an ordinary run, and follows them by the IDs it saved first. After a restart it finds them again. A
+cycle without a comparable score only trains the current version. Scores are comparable if the score
+definition, the content of `main` at the start and a hash of the training and validation rows match.
+
+**Undo** and **Return to version** are tasks of type `return`: a new commit with the earlier content,
+moved through the same journal and tag as a merge. They need no model, so they do not wait for a task
+that holds the slot for your decision.
+
+**Training check.** Automate also starts training before a merge and stops it at the first loss. Code
+that cannot train therefore goes to the audit and the fix rounds, not to `main`.
+
+**Weekly cap.** GPT and Gemini report their usage for free, Claude only with a call. Every Claude call
+is read for it. If the last reading is over five minutes old, one tiny call to a small model asks. A
+paused task gives up its slot. Once a change is merged, its training, score and undo go on during a
+pause, because they use no tokens and `main` should not hold an unscored version for days.
+
+**What Automate tells the models** is built from a list of allowed fields. Nothing of the final month,
+no data ID and no message with a file name is on it.

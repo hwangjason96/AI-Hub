@@ -123,6 +123,7 @@ class Protocol:
 
 class TrainBox(TestBox):
     kind = "train"
+    first_loss = False  # stop at the first loss: a check that training can start
 
     def __init__(self, config):
         super().__init__(config)
@@ -178,6 +179,8 @@ class TrainBox(TestBox):
             mounts += ["--ro-bind", str(weights), "/weights"]
 
         proto, stop_copy = Protocol(training, report), threading.Event()
+        if self.first_loss:
+            proto.report = lambda step, loss: proto.trouble.set()
         ours, theirs, released = [], [], False
         process = group = stopped = None
         reading = {}
@@ -205,6 +208,7 @@ class TrainBox(TestBox):
         except BaseException:
             for fd in ours:
                 os.close(fd)
+            await uninterrupted(self._forget(unit))
             raise
         finally:
             for fd in theirs:
@@ -228,7 +232,8 @@ class TrainBox(TestBox):
             stopped = await self._watch(process, group, seconds, proto.trouble, tick)
         finally:
             os.close(release)
-            await uninterrupted(self._end_all(process, group, reading, stop_copy, proto))
+            unused = None if released else unit
+            await uninterrupted(self._end_all(process, group, reading, stop_copy, proto, unused))
             # Before the gate opens, the output is the sandbox's own and may name private folders.
             if training and released:
                 output, result.truncated = reading["output"].result()
@@ -237,9 +242,16 @@ class TrainBox(TestBox):
         if training:
             result.bytes, result.sha256 = reading["weights"].result()
         result.score = proto.score
+        if self.first_loss and proto.count and not proto.code:
+            return
         result.code = stopped or self._judge(proto, process.returncode, training, result.bytes)
 
-    async def _end_all(self, process, group, reading: dict, stop_copy, proto: Protocol):
+    async def check(self, project, data, settings, staging: Path, result):
+        """Whether training reports a first loss in time."""
+        seconds = self.config.check_timeout
+        await self._job(project, data, settings, None, None, staging, result, None, None, seconds)
+
+    async def _end_all(self, process, group, reading: dict, stop_copy, proto: Protocol, unused):
         """Afterwards no process, reader or thread of this job is left."""
         self._kill(process, group)
         await process.wait()
@@ -254,6 +266,8 @@ class TrainBox(TestBox):
                 if task is not reading.get("weights"):  # a thread, which sees stop_copy
                     task.cancel()
             await asyncio.gather(*late, return_exceptions=True)
+            if unused:
+                await self._forget(unused)
         if late:
             raise SandboxError("the training job's pipes did not end")
 
@@ -326,3 +340,7 @@ class TrainBox(TestBox):
             os.close(source)
         return total, hashed.hexdigest()
 
+
+class CheckBox(TrainBox):
+    kind = "check"
+    first_loss = True

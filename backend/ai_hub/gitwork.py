@@ -83,7 +83,9 @@ class Git:
                 "GIT_COMMITTER_NAME": "AI-Hub", "GIT_COMMITTER_EMAIL": "ai-hub@localhost",
                 # A .gitattributes file in the project cannot switch on filters or hide a diff.
                 "GIT_ATTR_SOURCE": EMPTY_TREE, "GIT_NO_REPLACE_OBJECTS": "1",
-                "GIT_TERMINAL_PROMPT": "0", **(env or {}),
+                "GIT_TERMINAL_PROMPT": "0",
+                "GIT_OPTIONAL_LOCKS": "0",  # looking never blocks another Git command
+                **(env or {}),
             },
             input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=TIMEOUT,
         )  # fmt: skip
@@ -189,6 +191,33 @@ class Git:
                 if info.split()[1] == b"blob":  # not a folder of that name
                     found.add(path.decode())
             return main, found
+
+    def tree_id(self, project, commit: str) -> str:
+        with self.open(project) as repo:
+            return self.out(repo, "rev-parse", "--verify", f"{commit}^{{tree}}")
+
+    def restorable(self, project, head: str, task_id: str, target: str) -> str | None:
+        """Why main cannot go back to this merge, as an API error code. None if it can."""
+        with self.open(project) as repo:
+            self.clean(repo)
+            if self.rev(repo, MAIN) != head:
+                return "stale_head"
+            if self.rev(repo, tag(task_id)) != target:
+                raise Changed("tag")
+            self.tree(repo, target)
+            same = self.out(repo, "rev-parse", f"{head}^{{tree}}", f"{target}^{{tree}}").split()
+            return "no_change" if same[0] == same[1] else None
+
+    def restore(self, project, parent: str, target: str, message: str) -> str:
+        """A commit on top of parent with the content of an earlier commit. Moves no ref."""
+        with self.open(project) as repo:
+            self.tree(repo, target)
+            if self.run(
+                repo, "merge-base", "--is-ancestor", target, parent, codes=(0, 1)
+            ).returncode:
+                raise Changed("ancestry")
+            tree = self.out(repo, "rev-parse", f"{target}^{{tree}}")
+            return self.out(repo, "commit-tree", tree, "-p", parent, "-m", message)
 
     def files(
         self, project, commit: str, limit: int | None = None

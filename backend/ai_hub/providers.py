@@ -3,10 +3,10 @@
 import json
 import re
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from pathlib import Path
 
 from .sandbox import login_folder, login_mounts
+from .usage import utc
 
 NAMES = {"claude": "Claude", "gpt": "GPT", "gemini": "Gemini"}
 
@@ -46,10 +46,6 @@ class Outcome:
     tools: tuple[str, ...] = ()
     worked: bool = False  # the model had begun, so the call counts even if it failed
     refused: bool = False
-
-
-def utc(epoch: float) -> str:
-    return datetime.fromtimestamp(epoch, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def message(model: str, code: str) -> str:

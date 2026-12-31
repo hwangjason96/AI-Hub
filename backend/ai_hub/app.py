@@ -8,6 +8,7 @@ import re
 
 from aiohttp import web
 
+from .automate import Automate
 from .config import Config
 from .datasets import Datasets
 from .gitwork import Git
@@ -71,6 +72,13 @@ ERRORS = {
     "context_limit": (409, "The project's files are too large to train."),
     "invalid_training_config": (409, "The project's training.json is not valid. Ask Modify to fix it."),
     "repo_error": (500, "A Git operation on the project's repo failed."),
+    "stale_automation": (409, "Automate has changed. Look at it again before deciding."),
+    "automation_busy": (409, "Automate is on for a project. Turn it off first."),
+    "session_not_found": (404, "This automation session does not exist."),
+    "cycle_not_found": (404, "This cycle does not exist."),
+    "version_not_found": (404, "This version does not exist."),
+    "stale_head": (409, "The project has a newer version. Look at it again before deciding."),
+    "no_change": (409, "The project already has the content of this version."),
     "internal_error": (500, "The hub had a problem. Try again."),
 }
 
@@ -199,6 +207,40 @@ async def read_stop(request: web.Request) -> dict:
     return body
 
 
+async def read_automation(request: web.Request) -> dict:
+    body = await read_json(request, {"action_id", "version", "action"}, "invalid_request")
+    version = body["version"]
+    if (
+        not is_id(body["action_id"])
+        or type(version) is not int
+        or not 0 < version < 2**53
+        or body["action"] not in ("on", "off", "resume")
+    ):
+        raise Rejected("invalid_request")
+    return body
+
+
+async def read_analysis(request: web.Request) -> dict:
+    body = await read_json(request, {"action_id", "session_id", "action"}, "invalid_request")
+    ids = is_id(body["action_id"]) and is_id(body["session_id"])
+    if not ids or body["action"] not in ("analyze", "decline"):
+        raise Rejected("invalid_request")
+    return body
+
+
+async def read_return(request: web.Request) -> dict:
+    body = await read_json(request, {"action_id", "head", "task_id"}, "invalid_request")
+    head = body["head"]
+    if (
+        not is_id(body["action_id"])
+        or not is_id(body["task_id"])
+        or not isinstance(head, str)
+        or not re.fullmatch(r"[0-9a-f]{40}", head)
+    ):
+        raise Rejected("invalid_request")
+    return body
+
+
 def read_margin(value) -> float:
     if type(value) not in (int, float):
         raise Rejected("invalid_request")
@@ -250,6 +292,7 @@ class Hub:
         git, self.datasets = Git(repos, config.data), Datasets(config.data)
         self.workflow = Workflow(config, self.store, self.runner, git, self.datasets)
         self.training = Training(config, self.store, git, self.datasets)
+        self.automate = Automate(self.store, self.runner, git, self.workflow, self.training)
         self.projects = Projects(self.store, repos, self.project_ready)
         self.projects.recover()
         self.project_ready()
@@ -352,6 +395,29 @@ class Hub:
                 act = self.training.final if match[2] == "/final" else self.training.stop_run
                 receipt, new = act(match[1], **body)
                 return reply(receipt, 202 if new else 200)
+        if (match := re.fullmatch(r"/api/projects/([^/]+)/automation", path)) and reading:
+            query = list(request.query.items())
+            if not is_id(match[1]) or len(query) > 1 or not all(
+                name == "before" and is_id(value) for name, value in query
+            ):
+                raise Rejected("invalid_request")
+            found = await self.automate.snapshot(match[1], request.query.get("before"))
+            if code := found["setting"]["reason"]:
+                found["setting"]["reason"] = {"code": code, "message": ERRORS[code][1]}
+            return reply(found)
+        if match := re.fullmatch(r"/api/projects/([^/]+)/(automation|automation/analysis|return)", path):
+            if request.method == "POST":
+                read, act = {
+                    "automation": (read_automation, self.automate.act),
+                    "automation/analysis": (read_analysis, self.automate.analysis),
+                    "return": (read_return, self.automate.go_back),
+                }[match[2]]
+                body = await read(request)
+                if not is_id(match[1]) or request.query:
+                    raise Rejected("invalid_request")
+                done = act(match[1], **body)
+                receipt, new = done if isinstance(done, tuple) else await done
+                return reply(receipt, 202 if new else 200)
         if match := re.fullmatch(r"/api/projects/([^/]+)/archive", path):
             if request.method == "POST":
                 await read_json(request, set(), "invalid_request")
@@ -382,8 +448,10 @@ class Hub:
     async def start(self, _app=None):
         self.workflow.start()
         self.training.start()
+        self.automate.start()
 
     async def close(self, _app=None):
+        await self.automate.stop()
         await asyncio.gather(self.workflow.stop(), self.training.stop())
         await self.projects.stop()
         await self.runner.stop()

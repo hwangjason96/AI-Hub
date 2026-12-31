@@ -20,16 +20,21 @@ from pathlib import Path
 from . import agents
 from .agents import NAMES, WRITERS, ModelFailed, Stop, failure
 from .config import Config
-from .datasets import Datasets
+from .datasets import DataError, Datasets
 from .gitwork import Changed, Git, RepoError, Unsafe
 from .runner import Runner
 from .store import Rejected, Store, now
-from .tasks import ACTIONS, TERMINAL, Tasks, allowed, layers_to_fix
+from .tasks import ACTIONS, TERMINAL, Tasks, allowed, decision, to_fix
 from .testbox import SandboxError, TestBox
 
 log = logging.getLogger("ai_hub")
 CHECK_EVERY = 30 * 60
 AFTER = {"compute": "visual", "visual": "tests"}
+# Trouble that is not the change's fault. Automate waits for you instead of failing the task.
+HOLDS = {
+    "repo_changed", "repo_error", "sandbox_error", "data_missing", "invalid_data", "data_changed",
+    "disk_full", "context_limit", "internal_error",
+}  # fmt: skip
 OPEN = ("running", "waiting")
 
 
@@ -52,6 +57,8 @@ class Workflow:
         self.git = git
         self.datasets = datasets
         self.box = TestBox(config)
+        self.auto = None  # Automate, which clears each step of its own tasks
+        self.check = None  # Training.check
         self.enabled = True  # off in tests that look at other things
         self.started = time.time()
         self.event = asyncio.Event()
@@ -68,7 +75,7 @@ class Workflow:
                 raise Rejected("task_id_conflict")
             return {"task_id": task_id, "version": 1}, False
         self.store.require_active(project_id)
-        if self.tasks.busy(project_id):
+        if self.tasks.busy(project_id) or self.store.cycles.owner() == project_id:
             raise Rejected("project_busy")
         with self.store.db:
             self.store._begin()
@@ -93,31 +100,40 @@ class Workflow:
         doc = self.tasks.load(task_id)
         if doc["version"] != version:
             raise Rejected("stale_task")
-        if action not in allowed(doc):
+        if doc["automatic"] or action not in allowed(doc):
             raise Rejected("action_not_allowed")
-        at, before = now(), doc["status"]
-        crossing = self._decide(doc, action, at)
-        with db:
-            self.store._begin()
-            self.tasks.write(doc, at)
-            db.execute(
-                "INSERT INTO actions VALUES (?, ?, ?, ?, ?, ?)",
-                (action_id, task_id, version, action, doc["version"], at),
-            )
-            self.tasks.note(task_id, at, "decision", action=action, head=doc["head"])
-            if crossing:
-                self.tasks.note(task_id, at, "crossing", **crossing)
+        before = doc["status"]
+        self._decided(doc, action, action_id)
         if doc["status"] == "cancelling" and before in ("running", "waiting_reset") and self.job:
             self.job.cancel()
         self.wake()
         return {"task_id": task_id, "version": doc["version"]}, True
 
+    def _decided(self, doc: dict, action: str, action_id: str | None = None):
+        """Save a decision, yours with its receipt or Automate's."""
+        at, task_id, version = now(), doc["task_id"], doc["version"]
+        crossing = self._decide(doc, action, at)
+        with self.store.db:
+            self.store._begin()
+            self.tasks.write(doc, at)
+            if action_id:
+                self.store.db.execute(
+                    "INSERT INTO actions VALUES (?, ?, ?, ?, ?, ?)",
+                    (action_id, task_id, version, action, doc["version"], at),
+                )
+            self.tasks.note(task_id, at, "decision", action=action, head=doc["head"],
+                            automatic=doc["automatic"])  # fmt: skip
+            if crossing:
+                self.tasks.note(task_id, at, "crossing", **crossing)
+
     def _decide(self, doc: dict, action: str, at: str) -> dict | None:
         """Apply a decision. Returns the log entry of a vote it cut short, if any."""
         crossing = None
-        if action == "start":
-            doc["status"] = "queued"
-        elif action == "cancel" and doc["status"] in ("not_started", "queued"):
+        if action == "start" or (action == "resume" and doc["status"] == "paused"):
+            doc["status"], doc["error"] = "queued", None
+        elif action == "cancel" and not doc["base"] and doc["status"] in (
+            "not_started", "queued", "paused",
+        ):  # fmt: skip
             doc["status"] = "cancelled"
         elif action in ("cancel", "reject", "discard"):
             doc["_outcome"] = {"cancel": "cancelled", "reject": "rejected"}.get(action, "discarded")
@@ -137,7 +153,7 @@ class Workflow:
                 doc["step"] = "compute"
             elif action == "fix":
                 self._close(doc, "completed", at)
-                doc["_findings"], doc["_tests"] = doc["audit"]["findings"], doc["tests"]
+                doc["_findings"], doc["_tests"] = to_fix(doc), doc["tests"]
                 doc["tests"] = doc["audit"] = None
                 doc["round"] += 1
                 doc["step"] = "compute"
@@ -168,8 +184,11 @@ class Workflow:
             self.event.clear()
             wait = None
             try:
-                doc = self.tasks.holder() or self.tasks.next_queued()
+                doc = self.tasks.next_quick() or self.tasks.holder() or self.tasks.next_queued()
                 if doc:
+                    if doc["automatic"] and not self.auto.stopping() and (pick := decision(doc)):
+                        self._decided(doc, pick)
+                        continue
                     if doc["status"] in ("queued", "running", "cancelling"):
                         await self._job(self._turn(doc["task_id"]))
                         continue
@@ -213,21 +232,60 @@ class Workflow:
             return  # decided between being picked and getting here
         try:
             if doc["status"] == "queued":
-                doc["status"], doc["step"] = "running", "plan"
+                first = "merge" if doc["type"] == "return" else "plan"
+                doc["status"], doc["step"] = "running", doc["step"] or first
                 self._save(doc)
             elif doc["status"] == "cancelling":
                 await self._cleanup(doc)
             elif doc.get("_journal"):
                 await self._finish_journal(doc)
+            elif doc["automatic"] and doc["step"] != "merge" and not await self._cleared(doc):
+                pass
             elif not doc["base"]:
                 await self._prepare(doc)
             else:
                 await getattr(self, f"_do_{doc['step']}")(doc)
         except Exception as problem:
             stop = self._reason(problem)
+            held = self.tasks.load(task_id)
+            if held["automatic"] and held["type"] != "return" and stop.code in HOLDS:
+                self.auto.hold(stop.code, None, stop.message)
+                self._park(held, failure(stop.code, None, stop.message))
+                return
             log.error("task=%s step=%s failed: %s (%s)", task_id, doc["step"], stop.code,
                       type(problem.__cause__ or problem).__name__)  # fmt: skip
             self._fail(task_id, stop)
+
+    async def _cleared(self, doc: dict) -> bool:
+        """Whether an automatic task may take its next step. If not, it leaves the slot."""
+        if not self.auto.stopping():
+            model = self._next_model(doc)
+            clear = await self.auto.clear(model)
+            doc |= self.tasks.load(doc["task_id"])
+            if clear and not self.auto.stopping():
+                return True
+        if self.auto.stopping():
+            doc["automatic"] = False  # yours from here on
+        self._park(doc)
+        return False
+
+    def _park(self, doc: dict, error: dict | None = None):
+        writer = self._writer(doc)
+        if doc["steps"] and doc["steps"][-1] is not writer:
+            self._close(doc, "interrupted", now(), error)
+        doc["status"], doc["error"] = "paused", error
+        self._save(doc, "paused", code=error and error["code"])
+
+    @staticmethod
+    def _next_model(doc: dict) -> str | None:
+        step, work = doc["step"], doc.get("_work") or {}
+        if step in WRITERS:
+            return work.get("model") or WRITERS[step][0]
+        if step == "vote":
+            return work["voters"][work["voter"]]
+        if step == "audit":
+            return "claude" if doc.get("_gemini_wrote") else "gemini"
+        return {"plan": "gpt", "critique": "gemini"}.get(step)
 
     @staticmethod
     def _reason(problem: Exception) -> Stop:
@@ -239,6 +297,8 @@ class Workflow:
             return Stop("unsafe_path")
         if isinstance(problem, SandboxError):
             return Stop("sandbox_error")
+        if isinstance(problem, DataError):
+            return Stop(problem.code, None, problem.message)
         if isinstance(problem, RepoError):
             return Stop("repo_error")
         return Stop("internal_error")
@@ -268,12 +328,13 @@ class Workflow:
     # Saving
 
     CLEAR = {"instruction": None, "ballot": None, "reply": None}
+    ALL = CLEAR | {"cycle": None}
 
     def _save(self, doc: dict, kind: str | None = None, texts=None, crossing=None, **data):
         """One transaction: the document, its log entries and its private texts."""
         at = now()
         if doc["status"] in TERMINAL:
-            texts = self.CLEAR
+            texts = self.ALL
         with self.store.db:
             self.store._begin()
             self.tasks.write(doc, at)
@@ -349,6 +410,19 @@ class Workflow:
     async def _prepare(self, doc: dict):
         _, project = self._project(doc)
         main, base = await self._thread(self.git.prepare, project, doc["task_id"])
+        if doc["type"] == "return":
+            if main != doc["_expected"]:
+                raise Changed("main")
+            head = await self._thread(
+                self.git.restore, project, main, doc["_target"], f"{doc['text']}\n\nTask: {doc['task_id']}"
+            )
+            diff = await self._thread(self.git.diff, project, main, head)
+            doc.update(base=main, head=head, diff=None, _main=main)
+            if len(diff.encode()) <= agents.MAX_DIFF:
+                doc["diff"] = diff
+            doc["_journal"] = {"op": "branch", "old": None, "new": head}
+            self._save(doc)
+            return
         preview = await self.datasets.preview(doc["project_id"])
         doc.update(base=base, head=base, diff="", _main=main, _data=preview)
         doc["_journal"] = {"op": "branch", "old": None, "new": base}
@@ -376,10 +450,16 @@ class Workflow:
             doc["head"], doc["diff"] = journal["new"], journal["diff"]
             record = self._writer(doc) or doc["steps"][-1]
             record.update(status="completed", finished_at=now(), error=None, head=doc["head"])
-            if doc["step"] == "compute" and record.get("crossing"):
-                doc["_crossed"] = doc["round"]
             if record["model"] == "gemini":
                 doc["_gemini_wrote"] = True
+                doc["_by_gemini"] = [*doc.get("_by_gemini", []), [journal["old"], journal["new"]]]
+            if doc["step"] == "minor":
+                doc["tests"], doc["audit"]["head"] = journal["tests"], doc["head"]
+                doc["_fixed"] = doc.pop("_minor")["finding"]
+                self._to_review(doc)
+                return
+            if doc["step"] == "compute" and record.get("crossing"):
+                doc["_crossed"] = doc["round"]
             doc["step"], doc["_work"] = AFTER[doc["step"]], None
             self._save(doc, "committed", texts=self.CLEAR, model=record["model"])
         else:
@@ -400,7 +480,8 @@ class Workflow:
         files = await self._thread(self.git.files, project, doc["head"])
         env = agents.environment(self.box.packages(), self.config.python)
         source = agents.snapshot(files)
-        return agents.instruction(doc["step"], doc, row, source, env, doc.get("_data"))
+        notes = self.tasks.payload(doc["task_id"], "cycle")
+        return agents.instruction(doc["step"], doc, row, source, env, doc.get("_data"), notes)
 
     async def _before_launch(self, doc: dict):
         """Close an attempt cut off earlier, so that trouble found now is not put on it."""
@@ -441,10 +522,11 @@ class Workflow:
         doc = self.tasks.load(doc["task_id"])
         log.info("task=%s step=%s model=%s result=%s seconds=%.1f",
                  doc["task_id"], step, model, code or "answered", seconds)  # fmt: skip
+        paused = code in ("limit_reached", "sign_in_required")
         self.tasks.log(doc["task_id"], now(), "call", step=step, round=doc["round"], model=model,
                        result=code or "answered", seconds=seconds, head=doc["head"],
-                       reply=outcome.text)  # fmt: skip
-        if code in ("limit_reached", "sign_in_required"):
+                       charged=outcome.worked or not paused, reply=outcome.text)  # fmt: skip
+        if paused:
             if not outcome.worked:
                 doc["calls"] -= 1  # turned away before any work
             if doc["calls"] >= doc["call_limit"]:
@@ -463,6 +545,10 @@ class Workflow:
 
     def _pause(self, doc: dict, model: str, code: str, reset_at: str | None):
         error = failure(code, model, reset_at=reset_at)
+        if doc["automatic"]:
+            self.auto.hold(code, model, None, reset_at)
+            self._park(doc, error)
+            return
         doc["error"], doc["status"] = error, code
         doc["steps"][-1].update(status="waiting", error=error)
         if code == "limit_reached" and doc.get("_waits"):
@@ -658,29 +744,78 @@ class Workflow:
     async def _do_tests(self, doc: dict):
         self._open(doc, None)
         self._save(doc)
+        doc["tests"] = await self._examine(doc, doc["head"])
+        self._close(doc, "completed", now())
+        doc["step"] = "audit"
+        self._save(doc, "tests", result=doc["tests"])
+
+    async def _examine(self, doc: dict, commit: str) -> dict:
+        """The project's tests, and for Automate also whether training can start."""
         _, project = self._project(doc)
         with tempfile.TemporaryDirectory(
             dir=self.config.data, prefix="scratch-", ignore_cleanup_errors=True
         ) as folder:
             source = Path(folder, "project")
-            await self._thread(self.git.export, project, doc["head"], source)
+            await self._thread(self.git.export, project, commit, source)
             result = await self.box.run(source)
-        doc["tests"] = {"head": doc["head"], **result}
-        self._close(doc, "completed", now())
-        doc["step"] = "audit"
-        self._save(doc, "tests", result=doc["tests"])
+            if doc["automatic"] and result["status"] == "passed":
+                files = await self._thread(self.git.files, project, doc["base"])
+                before = json.loads(files["training.json"][1])
+                result = await self.check(doc["project_id"], source, before) or result
+        return {"head": commit, **result}
 
     async def _do_audit(self, doc: dict):
         model = "claude" if doc.get("_gemini_wrote") else "gemini"  # nobody audits their own work
         doc, reply = await self._ask(doc, model)
         if reply is None:
             return
-        audit = agents.read_audit(reply, doc["tests"]["status"] != "passed", model)
+        failed, edit = doc["tests"]["status"] != "passed", None
+        if doc["automatic"] and model == "gemini":
+            audit, edit = agents.read_audit_edit(reply, failed)
+        else:
+            audit = agents.read_audit(reply, failed, model)
         doc["audit"] = {**audit, "head": doc["head"]}
         self._close(doc, "completed", now())
+        if edit and doc["diff"]:
+            doc["_minor"], doc["step"] = edit, "minor"
+            self._save(doc)
+            return
+        self._to_review(doc)
+
+    def _to_review(self, doc: dict):
         doc["step"], doc["status"] = "review", "awaiting_review"
         self._open(doc, None, "waiting")
         self._save(doc)
+
+    async def _do_minor(self, doc: dict):
+        """Try the one small fix Gemini offered with a passing audit. If it fails, leave it out."""
+        _, project = self._project(doc)
+        head = doc["head"]
+        self._open(doc, "gemini")
+        self._save(doc)
+        reason = None
+        try:
+            files = await self._thread(self.git.files, project, head)
+            edits = agents.read_minor(doc["_minor"], doc["audit"]["findings"], files)
+            commit = await self._thread(
+                self.git.commit, project, head, edits, f"Gemini: minor fix\n\nTask: {doc['task_id']}"
+            )
+            diff = await self._thread(self.git.diff, project, doc["base"], commit)
+            if not diff or len(diff.encode()) > agents.MAX_DIFF:
+                raise Stop("invalid_output", "gemini")
+            tests = await self._examine(doc, commit)
+            if tests["status"] != "passed":
+                reason = failure("invalid_output", "gemini", "This small fix did not pass the tests.")
+        except Stop as stop:
+            reason = failure(stop.code, "gemini", stop.message)
+        if reason:
+            self._close(doc, "failed", now(), reason)
+            doc["_minor"] = None
+            self.tasks.log(doc["task_id"], now(), "minor", dropped=reason["message"])
+            self._to_review(doc)
+            return
+        doc["_journal"] = {"op": "advance", "old": head, "new": commit, "diff": diff, "tests": tests}
+        self.tasks.save(doc, now(), visible=False)
 
     async def _do_merge(self, doc: dict):
         _, project = self._project(doc)
@@ -693,4 +828,4 @@ class Workflow:
         self.tasks.save(doc, now(), visible=False)
 
 
-__all__ = ["ACTIONS", "Workflow", "layers_to_fix"]
+__all__ = ["ACTIONS", "Workflow"]

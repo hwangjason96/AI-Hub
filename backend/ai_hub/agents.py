@@ -38,6 +38,10 @@ MESSAGES = {
     "sandbox_error": "The sandbox could not run.",
     "call_limit": "This task has used all its model calls.",
     "internal_error": "The hub had a problem with this task.",
+    "data_missing": "The project's data folder has no usable data.",
+    "invalid_data": "The project's data files are not usable.",
+    "data_changed": "The project's data files were changed while the hub read them.",
+    "disk_full": "There is not enough free disk space.",
     "crossing_denied": "{name} was not allowed to change files outside its layer.",
     "all_writers_failed": "All three models failed to make this edit.",
 }
@@ -157,6 +161,23 @@ TRAINING_AUDIT = (
     "Also check train.py against the training contract: horizons, scaling fitted on training data only, "
     "and any use of information that was not yet known."
 )
+AUTOMATIC = """This change is part of an automatic loop that nobody watches. After the tests, the hub also starts
+training with the changed code and stops it at the first loss. The first report() must come within
+5 minutes of the start, data loading included. After the merge it trains fully and scores the
+validation month. A worse score undoes the change.
+- Never change what score() measures, the metric's meaning, its horizon, or how evaluation examples
+  are made or chosen. Keep data and seed in training.json as they are."""
+MINOR_EDIT = """If verdict is pass, you may also fix one minor finding yourself. Add a third field "minor_edit":
+{"finding":0,"files":[{"path":"...","text":"complete new content"}]}, or null. finding is the index of a
+minor finding in findings, and files holds exactly the one existing text file named in its path. The
+hub keeps the edit only if all tests pass with it. Offer it only for a small and certain fix."""
+AUTO_PLAN = """The request comes from the loop, so choose the change yourself. "earlier cycles" shows what was tried
+and what it scored on the validation month. Plan the one change most likely to improve that score.
+- Start with the unresolved findings, if any, as part of this change.
+- "edits by Gemini" were merged without a review by you or Claude. Review them first. If one is wrong,
+  include its correction for the layer that owns the file, and say so in the summary.
+- Do not repeat a change that was undone or discarded unless the plan says what is different now.
+- List every problem likely to come up in risks, with what to do about each."""
 NO_PREVIEW = {"notice": "No preview was taken when this task began."}
 PREVIEW_RULE = (
     "The training data preview shows only rows the project may train on. Never copy its records into "
@@ -196,11 +217,13 @@ def as_text(content: bytes) -> str | None:
 
 
 def instruction(
-    step: str, doc: dict, project: dict, source: str, env: str, preview: dict | None = None
-) -> str:
+    step: str, doc: dict, project: dict, source: str, env: str, preview: dict | None = None,
+    notes: str | None = None,
+) -> str:  # fmt: skip
     """One complete instruction. The critique, which can search the web, gets no preview."""
     kind = "Build this new project." if doc["type"] == "build" else "Change this project."
-    parts = [f"Step: {step}", kind, LAYERS, env, TRAINING, TRAINING_FOR[doc["type"]], DATA_RULE]
+    parts = [f"Step: {step}", kind, LAYERS, env, TRAINING, TRAINING_FOR[doc["type"]]]
+    parts += [AUTOMATIC] * doc["automatic"] + [DATA_RULE]
     score = {k: project[k] for k in ("metric", "direction", "margin")}
     parts += [
         data("request", doc["text"]), data("goal", project["goal"]), data("score", score),
@@ -213,6 +236,8 @@ def instruction(
     if step in OWNER:
         parts.append(data("critique", doc["critique"]))
     if step == "plan":
+        if notes:
+            parts += [notes, AUTO_PLAN]
         parts.append(
             'Plan the smallest complete change that meets the request. Reply format: {"summary":'
             '"...","api":"..." or null,"compute":"..." or null,"visual":"..." or null,"risks":'
@@ -260,6 +285,11 @@ def instruction(
             "- path must belong to the finding's layer. findings may be empty.",
             TRAINING_AUDIT,
         ]  # fmt: skip
+        if doc["automatic"]:
+            parts.append(
+                "A change to what score() measures, or to the examples it is measured on, is blocking."
+            )
+            parts += [] if doc.get("_gemini_wrote") else [MINOR_EDIT]
     return bounded(parts)
 
 
@@ -451,3 +481,24 @@ def read_audit(reply: str, tests_failed: bool, model: str = "gemini") -> dict:
     need((audit["verdict"] == "block") == blocking, model)
     need(blocking or not tests_failed, model)
     return audit
+
+
+def read_audit_edit(reply: str, tests_failed: bool) -> tuple[dict, dict | None]:
+    """Gemini's audit and the small fix it may offer. Only the audit itself has to be valid."""
+    value = parse(reply, "gemini")
+    edit = value.pop("minor_edit", None)
+    audit = read_audit(json.dumps(value), tests_failed)
+    if audit["verdict"] != "pass" or not isinstance(edit, dict) or set(edit) != {"finding", "files"}:
+        return audit, None
+    return audit, edit
+
+
+def read_minor(edit: dict, findings: list[dict], files: dict[str, tuple[str, bytes]]) -> dict:
+    """The offered fix as an edit: one existing text file, the one its finding names."""
+    index = edit["finding"]
+    need(type(index) is int and 0 <= index < len(findings), "gemini")
+    found = findings[index]
+    edits, _, _ = read_edits(json.dumps({"files": edit["files"]}), found["layer"], files, "gemini")
+    need(list(edits) == [found["path"]] and found["path"] in files, "gemini")
+    need(edits[found["path"]] is not None, "gemini")
+    return edits
