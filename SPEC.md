@@ -178,7 +178,7 @@ The Pi still needs power and an internet connection to run cycles.
 
 | Limit | Value |
 | --- | --- |
-| Model calls per chat prompt | 3 |
+| Model calls per chat prompt | 3, plus one retry per model for a quick temporary error |
 | Model calls per Barrack task | About 5, up to 11 with both fix rounds |
 | Extra calls per failed or refused edit | Up to 2 |
 | Extra calls per request to cross layers | 2 |
