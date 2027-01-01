@@ -40,6 +40,28 @@ def audit(*findings):
     return json.dumps({"verdict": "block" if block else "pass", "findings": findings})
 
 
+class LongAuditTest(unittest.TestCase):
+    DIFF = (
+        "diff --git a/old.py b/old.py\nindex 1..2 100644\n--- a/old.py\n+++ b/old.py\n@@ -1 +1 @@\n-A = 1\n+A = 2\n"
+        "diff --git a/new.py b/new.py\nnew file mode 100644\nindex 0..3\n--- /dev/null\n+++ b/new.py\n"
+        "@@ -0,0 +1,2 @@\n+diff --git a/x b/x\n+NEW = 1\n"
+        "diff --git a/gone.py b/gone.py\ndeleted file mode 100644\n--- a/gone.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-G = 1\n"
+    )  # fmt: skip
+
+    def prompt(self, source):
+        doc = {"type": "build", "text": "t", "automatic": False, "plan": PLAN, "diff": self.DIFF, "tests": PASSED}
+        project = {"goal": "g", "metric": "m", "direction": "higher", "margin": 1}
+        return agents.instruction("audit", doc, project, source, "env")
+
+    def test_a_new_file_is_sent_once_when_the_audit_would_be_too_long(self):
+        self.assertIn(self.DIFF, self.prompt("short"))
+        long = self.prompt("x" * agents.MAX_GEMINI)
+        self.assertNotIn("NEW = 1", long)
+        for kept in ("+A = 2", "-G = 1", "b/new.py\nnew file mode 100644\n(new file, complete"):
+            self.assertIn(kept, long)
+        self.assertIn("Audit the whole diff", long)
+
+
 class TaskCase(ProjectCase):
     works = True
     real_box = False

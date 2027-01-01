@@ -14,7 +14,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .config import MODELS, Config
-from .agents import SYSTEM
+from .agents import MAX_GEMINI, SYSTEM
 from . import usage
 from .providers import PROVIDERS, Codex, Outcome, Role, chat_role, json_lines, message
 from .sandbox import wrap
@@ -221,6 +221,8 @@ class Runner:
 
     async def agent(self, model: str, step: str, prompt: str, system: str = "") -> Outcome:
         """One Barrack call: no chat, no memory, no files, and no retry."""
+        if model == "gemini" and len(prompt.encode()) > MAX_GEMINI:
+            return Outcome(code="context_limit")  # better than an answer to half of it
         outcome = await self._agent(model, step, prompt, system)
         if outcome.code == "model_error" and not outcome.worked and not await self._sandboxed():
             return Outcome(code="sandbox_error")  # not this model's fault

@@ -543,6 +543,11 @@ class RealRunnerTest(Case):
         self.assertEqual((doc["calls"], doc["tests"]["status"]), (6, "passed"))
         self.assertTidy()
 
+    async def test_gemini_never_gets_a_prompt_it_would_see_cut_off(self):
+        with patch("ai_hub.runner.MAX_GEMINI", 50):
+            self.assertEqual((await self.hub.runner.agent("gemini", "audit", "é" * 26)).code, "context_limit")
+            self.assertEqual((await self.hub.runner.agent("gpt", "audit", "é" * 26)).code, "")
+
     async def test_a_missing_sandbox_stops_the_task(self):
         with patch.object(self.hub.config, "bwrap", "/usr/bin/not-there"):
             _, task_id = await self.project()

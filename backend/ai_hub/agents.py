@@ -11,6 +11,7 @@ KIB = 1024
 MAX_FILE = 64 * KIB
 MAX_SNAPSHOT = 256 * KIB
 MAX_INSTRUCTION = 1024 * KIB
+MAX_GEMINI = 180 * KIB  # agy silently cuts a prompt off after about 191,000 bytes
 MAX_DIFF = 512 * KIB
 MAX_REPLY = 256 * KIB
 MAX_CONTENT = 128 * KIB
@@ -321,7 +322,24 @@ def instruction(
                 "A change to what score() measures, or to the examples it is measured on, is blocking."
             )
             parts += [] if doc.get("_gemini_wrote") else [MINOR_EDIT]
+        if len("\n\n".join(parts).encode()) > MAX_GEMINI:
+            whole = data("diff", doc["diff"])
+            parts[parts.index(whole)] = data("diff", without_new_files(doc["diff"]))
     return bounded(parts)
+
+
+def without_new_files(diff: str) -> str:
+    """The diff with only the name of each added file. The source beside it has their full text."""
+    out, skipping = [], False
+    for line in diff.split("\n"):
+        if line.startswith("diff --git "):  # lines of a file begin with a space, + or -
+            skipping = False
+        if not skipping:
+            out.append(line)
+        if line.startswith("new file mode "):
+            out.append("(new file, complete in the source above)")
+            skipping = True
+    return "\n".join(out)
 
 
 def bounded(parts: list[str]) -> str:
