@@ -169,6 +169,8 @@ class Runner:
         provider = PROVIDERS[model]
         if not all(login.exists() for login in provider.logins(self.config.home)):
             return Outcome(code="sign_in_required")
+        if model == "gemini" and len(prompt.encode()) > MAX_GEMINI:
+            return Outcome(code="context_limit")
         if model == "gpt":
             await self._refresh_catalogue()
         cwd = self.chats / chat_id / "cwd"

@@ -45,6 +45,12 @@ class RunTest(HubCase):
         _, results = await self.ask("four", chat)
         self.assertEqual(self.seen(results["gpt"]), [only, "four"])
 
+    async def test_gemini_is_not_asked_when_its_tool_would_cut_the_prompt_off(self):
+        with patch("ai_hub.runner.MAX_GEMINI", 50):
+            _, results = await self.ask("é" * 26)
+        self.assertEqual(results["gemini"]["code"], "context_limit")
+        self.assertEqual({results[m]["status"] for m in ("claude", "gpt")}, {"answered"})
+
     async def test_failures(self):
         for word, code, reset in (
             ("auth", "sign_in_required", None), ("context", "context_limit", None),
